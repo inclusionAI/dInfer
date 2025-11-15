@@ -39,6 +39,7 @@ command:
   - git clone git@code.alipay.com:LLMInfra/dInfer.git
   - git -C dInfer fetch --depth 1 origin ${{commit_id}}
   - git -C dInfer checkout -q FETCH_HEAD
+  - pip install numpy==1.26.4
   - cd dInfer
   - pip install .
   - pip install pytest-xdist 
