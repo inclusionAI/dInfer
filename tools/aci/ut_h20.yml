@@ -41,8 +41,6 @@ command:
   - git -C dInfer checkout -q FETCH_HEAD
   - cd dInfer
   - pip install -e .
-  - pip uninstall flash_attn -y
   - pip install numpy==1.26.4
-  - pip install flash_attn==2.8.3 --no-deps -force-reinstall
   - pip install pytest-xdist 
   - pytest -n 4 --dist=loadfile tests/test_bd.py tests/test_llada.py tests/test_wo_model.py tests/test_llada_moe.py
