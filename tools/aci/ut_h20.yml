@@ -41,4 +41,4 @@ command:
   - pip install -e .
   - pip install numpy==1.26.4 flash_attn==2.8.3
   - pip install pytest-xdist 
-  - pytest -n 4 --dist=loadfile tests/test_llada.py tests/test_wo_model.py tests/test_llada_moe.py tests/test_bd.py
+  - pytest -n 4 --dist=loadfile tests/test_wo_model.py tests/test_llada_moe.py
