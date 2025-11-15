@@ -41,6 +41,11 @@ command:
   - git -C dInfer checkout -q FETCH_HEAD
   - cd dInfer
   - pip install .
+  - mkdir -p ./models/
   - pip install numpy==1.26.4
-  - pip install pytest-xdist 
+  - pip install pytest-xdist
+  - pip install aistudio-modelhub -U
+  - modelhub download -mid 21200018 -vid 91600055 -enable-mount -local-path ./models/LLaDA2.0-mini-preview
+  - modelhub download -mid 6300020 -vid 75000072 -enable-mount -local-path ./models/LLaDA-1.5
+  - python -m tools.transfer --input models/LLaDA2.0-mini-preview --output ./models/LLaDA2.0-mini-preview-fusedmoe
   - pytest -n 4 --dist=loadfile tests/test_llada.py tests/test_wo_model.py tests/test_llada_moe.py tests/test_bd.py
