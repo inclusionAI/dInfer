@@ -29,7 +29,6 @@ from test_generate import IterSmoothWithVicinityCacheDiffusionLLM as IterSmoothW
 
 model_path = "/mnt/infra/myx/models/LLaDA-1.5/"
 # model_path = "/data/myx/llm/vllm/model/LLaDA-1_5/"
-# model_path = './models/LLaDA-1.5'
 
 def get_prompts(tokenizer, mask_id, device, num=1):
     prompt = "Lily can run 12 kilometers per hour for 4 hours. After that, she can run 6 kilometers per hour. How many kilometers can she run in 8 hours? "
@@ -88,14 +87,14 @@ class SimulateBlockIteratorFactory:
 
 torch.cuda.set_device(0)
 device = torch.device(0)
-config = AutoConfig.from_pretrained(model_path, trust_remote_code=True, local_file_only=True)
+config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
 config.flash_attention = True
 model = LLaDAModelLM.from_pretrained(model_path, torch_dtype=torch.bfloat16, config=config).eval()
 model = model.to(device)
 fastdllm_model = LLaDAModelLM_fastdllm.from_pretrained(model_path, torch_dtype=torch.bfloat16, config=config).eval()
 fastdllm_model = fastdllm_model.to(device)
 decoder = ThresholdParallelDecoder(0, threshold=0.9, use_float64=True)
-tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True, local_files_only=True)
+tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
 input_ids = get_prompts(tokenizer, mask_id=126336, device=device)
 batch_size = 1
 input_ids = torch.tensor(input_ids).to(device).repeat(batch_size, 1)
