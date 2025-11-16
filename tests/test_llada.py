@@ -98,7 +98,7 @@ decoder = ThresholdParallelDecoder(0, threshold=0.9, use_float64=True)
 tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
 input_ids = get_prompts(tokenizer, mask_id=126336, device=device)
 batch_size = 1
-input_ids = torch.tensor(input_ids).to(device).repeat(batch_size, 1)
+input_ids = input_ids.clone().detach().to(device).repeat(batch_size, 1)
 
 
 def test_sw_dual_cache():
