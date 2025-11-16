@@ -74,7 +74,9 @@ def run_bd(use_kvcache):
         dllm = BlockDiffusionLLMAttnmask(model, decoder, BlockIteratorFactory(use_block_diffusion=True), early_stop=True)
       else:
         dllm = BlockDiffusionLLM(model, decoder, BlockIteratorFactory(use_block_diffusion=True),  cache_factory=KVCacheFactory('prefix',is_bd_model=True), early_stop=True)
-      out = dllm.generate(input_ids, gen_length=256, block_length=32)
+      vllm_config = get_current_vllm_config()
+      with set_forward_context(vllm_config):
+        out = dllm.generate(input_ids, gen_length=256, block_length=32)
       new_ans = tokenizer.decode(out[0, input_ids.shape[1]:], skip_special_tokens=True)
       
       #assert(new_ans == sample['answer'])
