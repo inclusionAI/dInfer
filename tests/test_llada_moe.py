@@ -90,7 +90,7 @@ def test_llada_moe_hierarchy():
   print('Test block-wise hierarchical diffusion MOE-LLM without KV-cache')
   dllm = BlockWiseDiffusionLLM(model, h_decoder, BlockIteratorFactory(), early_stop=True)
   vllm_config = get_current_vllm_config()
-  with set_forward_context(vllm_config):
+  with set_forward_context(None, vllm_config):
     res = dllm.generate(input_ids, gen_length=128, block_length=32)
     res1, nfe = generate_hierarchy(model, input_ids, gen_length=128, block_length=32, threshold=0.9, mask_id=156895, eos_id=156892,decoding='hierarchy_fast_v2',
                                         low_threshold=0.4, remask_threshold=0.4)
@@ -105,7 +105,7 @@ def test_llada_moe_blockwise():
   print('Test block-wise diffusion MOE-LLM without KV-cache')
   dllm = BlockWiseDiffusionLLM(model, decoder, BlockIteratorFactory(), early_stop=True)
   vllm_config = get_current_vllm_config()
-  with set_forward_context(vllm_config):
+  with set_forward_context(None, vllm_config):
     res = dllm.generate(input_ids, gen_length=128, block_length=32)
     res1, nfe = generate(model, input_ids, gen_length=128, block_length=32, threshold=0.9, mask_id=156895, eos_id=156892)
     res2, nfe = generate_merge(model, input_ids, None, gen_length=128, block_length=32, threshold=0.9, mask_id=156895, eos_id=156892, parallel_decoding='threshold', early_stop=False,)
@@ -125,7 +125,7 @@ def test_llada_moe_batching():
   print('Test block-wise diffusion MOE-LLM without KV-cache and batch size == 2')
   input_ids2 = get_prompts(tokenizer, mask_id=156895, device=device, num=2)
   vllm_config = get_current_vllm_config()
-  with set_forward_context(vllm_config):
+  with set_forward_context(None, vllm_config):
     res2 = dllm.generate(input_ids2, gen_length=128, block_length=32)
   assert res2.shape[0] == 2
 
@@ -135,7 +135,7 @@ def test_llada_moe_itersmooth():
   dllm = IterSmoothDiffusionLLM(model, decoder, BlockIteratorFactory(), early_stop=True)
   dllm1 = IterSmoothDiffusionLLM_test(model, decoder, BlockIteratorFactory(), early_stop=True)
   vllm_config = get_current_vllm_config()
-  with set_forward_context(vllm_config):
+  with set_forward_context(None, vllm_config):
     res = dllm.generate(input_ids, gen_length=128, block_length=32)
     res1 = dllm1.generate(input_ids, gen_length=128, block_length=32)
   assert dllm.num_forwards == dllm1.num_forwards
@@ -149,7 +149,7 @@ def test_llada_moe_dual_cache():
   print('Test block-wise diffusion MOE-LLM with dual KV-cache')
   dllm = BlockWiseDiffusionLLM(model, decoder, BlockIteratorFactory(), early_stop=True, cache_factory=KVCacheFactory('dual'))
   vllm_config = get_current_vllm_config()
-  with set_forward_context(vllm_config):
+  with set_forward_context(None, vllm_config):
     res = dllm.generate(input_ids, gen_length=256, block_length=32)
     res1, nfe = generate_with_dual_cache(model, input_ids, gen_length=256, block_length=32, threshold=0.9, mask_id=156895, eos_id=156892)
   res1 = res1[res1 != 156892]
@@ -163,7 +163,7 @@ def test_llada_moe_dual_cache_batching():
   dllm = BlockWiseDiffusionLLM(model, decoder, BlockIteratorFactory(), early_stop=True, cache_factory=KVCacheFactory('dual'))
   input_ids2 = get_prompts(tokenizer, mask_id=156895, device=device, num=2)
   vllm_config = get_current_vllm_config()
-  with set_forward_context(vllm_config):
+  with set_forward_context(None, vllm_config):
     res2 = dllm.generate(input_ids2, gen_length=256, block_length=32)
   assert res2.shape[0] == 2
 
@@ -173,7 +173,7 @@ def test_llada_moe_itersmooth_cache():
   dllm = IterSmoothDiffusionLLM(model, decoder, BlockIteratorFactory(), early_stop=True, cache_factory=KVCacheFactory('dual'))
   dllm1 = IterSmoothDiffusionLLM_test(model, decoder, BlockIteratorFactory(), early_stop=True, cache_factory=KVCacheFactory('dual'))
   vllm_config = get_current_vllm_config()
-  with set_forward_context(vllm_config):
+  with set_forward_context(None, vllm_config):
     res = dllm.generate(input_ids, gen_length=128, block_length=32)
     res1 = dllm1.generate(input_ids, gen_length=128, block_length=32)
   assert dllm.num_forwards == dllm1.num_forwards
@@ -189,7 +189,7 @@ def test_llada_moe_itersmooth_vicinity_cache():
   dllm = IterSmoothWithVicinityCacheDiffusionLLM(model, decoder, BlockIteratorFactory(), early_stop=True, cache_factory=KVCacheFactory('dual'))
   dllm1 = IterSmoothWithVicinityCacheDiffusionLLM_test(model, decoder, BlockIteratorFactory(), early_stop=True, cache_factory=KVCacheFactory('dual'))
   vllm_config = get_current_vllm_config()
-  with set_forward_context(vllm_config):
+  with set_forward_context(None, vllm_config):
     res = dllm.generate(input_ids, gen_length=128, block_length=32)
     res1 = dllm1.generate(input_ids, gen_length=128, block_length=32)
   assert dllm.num_forwards == dllm1.num_forwards
