@@ -40,7 +40,6 @@ command:
   - git -C dInfer fetch --depth 1 origin ${{commit_id}}
   - git -C dInfer checkout -q FETCH_HEAD
   - cd dInfer
-  - pip install .
-  - pip install numpy==1.26.4
+  - pip install . --no-deps
   - pip install pytest-xdist
   - pytest -n 4 --dist=loadfile tests/test_llada.py tests/test_wo_model.py tests/test_llada_moe.py tests/test_bd.py
