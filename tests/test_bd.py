@@ -33,7 +33,7 @@ sample_path = FILE_PATH.with_name(f"{FILE_PATH.stem}_sample.json")
 model = None
 gpu_id = 2
 device = torch.device(gpu_id)
-tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True, local_files_only=True)
 decoder = ThresholdParallelDecoder(temperature=0, threshold=0.9, mask_id=156895, eos_id=156892) 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -48,7 +48,7 @@ def init_vllm_dist(worker_id):
   # setup EP
   parallel_config = ParallelConfig(enable_expert_parallel = True)
   with set_current_vllm_config(VllmConfig(parallel_config = parallel_config)):
-      model_config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+      model_config = AutoConfig.from_pretrained(model_path, trust_remote_code=True, local_files_only=True)
       global model
       model = LLaDA2MoeModelLM(config=model_config).eval()
       model.load_weights(model_path, torch_dtype=torch.float32)

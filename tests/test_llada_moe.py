@@ -58,7 +58,7 @@ gpu_id = 1
 device = torch.device(gpu_id)
 decoder = ThresholdParallelDecoder(0, threshold=0.9, mask_id=156895, eos_id=156892, use_float64=True)
 h_decoder = HierarchyDecoder(0, threshold=0.9, mask_id=156895, eos_id=156892, low_threshold=0.4)
-tokenizer = AutoTokenizer.from_pretrained(moe_model_path, trust_remote_code=True)
+tokenizer = AutoTokenizer.from_pretrained(moe_model_path, trust_remote_code=True, local_files_only=True)
 input_ids = get_prompts(tokenizer, mask_id=156895, device=device)
 model = None
 
@@ -74,7 +74,7 @@ def init_vllm_dist(worker_id):
   # setup EP
   parallel_config = ParallelConfig(enable_expert_parallel = True)
   with set_current_vllm_config(VllmConfig(parallel_config = parallel_config)):
-      model_config = AutoConfig.from_pretrained(moe_model_path, trust_remote_code=True)
+      model_config = AutoConfig.from_pretrained(moe_model_path, trust_remote_code=True, local_files_only=True)
       global model
       model = LLaDAMoeModelLM(config=model_config).eval()
       model.load_weights(moe_model_path, torch_dtype=torch.bfloat16)
