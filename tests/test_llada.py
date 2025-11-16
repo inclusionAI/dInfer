@@ -89,6 +89,7 @@ torch.cuda.set_device(0)
 device = torch.device(0)
 config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
 config.flash_attention = True
+config.train_max_sequence_length = 4096
 model = LLaDAModelLM.from_pretrained(model_path, torch_dtype=torch.bfloat16, config=config).eval()
 model = model.to(device)
 fastdllm_model = LLaDAModelLM_fastdllm.from_pretrained(model_path, torch_dtype=torch.bfloat16, config=config).eval()
