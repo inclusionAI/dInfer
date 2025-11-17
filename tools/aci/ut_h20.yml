@@ -6,9 +6,9 @@ desc: dinfer-ut-h20-desc
 dima_id: 2025092500111185166
 
 # 机器规格配置
-cpu_num: 12
-mem: 100G
-disk: 250G
+cpu_num: 32
+mem: 800G
+disk: 200G
 gpu_type: h20-3e
 gpu_num: 4
 shared_mem: 1024000
