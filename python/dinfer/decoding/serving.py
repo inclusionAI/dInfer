@@ -225,7 +225,7 @@ def server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q
             except:
                 logger.error(f"[ERROR_Q exception in {rank}].")
 
-def _server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port
+def _server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port):
     device = torch.device(gpu_id)
 
     os.environ['MASTER_ADDR'] = '127.0.0.1'
@@ -313,10 +313,8 @@ class ServerGroup:
 
     def stop_running(self):
         for q in self.req_qs:
-            try:
-                q.put('stop', block=False)
-            except (OSError, ValueError, BrokenPipeError):
-                pass
+            q.put('stop', block=False)
+            
         for p in self.procs:
             if p.is_alive():
                 p.join(timeout=5)
