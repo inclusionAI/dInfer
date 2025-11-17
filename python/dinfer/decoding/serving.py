@@ -121,109 +121,88 @@ def generate(dllm, device, req_q, res_q):
         num_forwards = dllm.num_forwards
         if res_q is not None:
             res_q.put((out, num_forwards))
-
-
 def sglang_llada2_server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port, error_q=None):
-    try: 
-        torch.cuda.set_device(gpu_id)
-        device = torch.device(gpu_id)
-        logger.info(f'start v2 server. server port: {master_port}')
-
-        os.environ['MASTER_ADDR'] = 'localhost'
-        os.environ['MASTER_PORT'] = str(master_port)
-        from sglang.srt import distributed
-        distributed.init_distributed_environment(world_size, rank, 'env://', rank, 'nccl')
-        distributed.initialize_model_parallel(world_size, world_size, 1, backend='nccl')
-        from sglang.srt.server_args import ServerArgs
-        from sglang.srt.layers.moe import initialize_moe_config
-        from dinfer.model.modeling_llada2_moe_sglang import LLaDA2SGLangLM
-        from dinfer.decoding.diffusion_runner import ModelRunner
-        from sglang.srt.layers.dp_attention import initialize_dp_attention
-        model_config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
-        server_args = ServerArgs(model_path=model_path, enable_dp_attention=True, trust_remote_code=True, tp_size=world_size, dp_size = 1, pp_size = 1)
-        try:
-            from sglang.srt.server_args import set_global_server_args_for_scheduler
-        except ImportError:
-            pass
-        else:
-            set_global_server_args_for_scheduler(server_args)
-        initialize_dp_attention(
-            server_args=server_args,
-            model_config=model_config,
-        )
-        initialize_moe_config(server_args)
-        model = LLaDA2SGLangLM(config=model_config, expert_map_path='.').eval()
-        torch.set_default_dtype(torch.bfloat16)
-        model.load_weights(model_path, device=device)
-        initialize_moe_config(server_args)
-        
-        
-        model = model.to(device)
-        max_length = sample_params.max_length
-        model = ModelRunner(model, device, server_args=server_args, max_length=max_length, enable_compile=sample_params.enable_torch_compile)
-
-        dllm = init_generator(model, sample_params, backend='sglang', max_length=max_length)
-        generate(dllm, model.device, req_q=q, res_q=res_q)
-    except Exception as e:
-        error_msg = traceback.format_exc()
-        logger.error(f"[SGLANG SERVER PROCESS {rank} ERROR]: {error_msg}")
-        if error_q is not None:
-            try:
-                error_q.put(error_msg)
-            except (OSError, ValueError):
-                pass
-        raise
-
-def moe_server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port, error_q=None):
-    try: 
-        torch.cuda.set_device(gpu_id)
-        device = torch.device(gpu_id)
-        logger.info(f'start MOE server. server port: {master_port}')
-
-        os.environ['MASTER_ADDR'] = 'localhost'
-        os.environ['MASTER_PORT'] = str(master_port)
-        vllm_dist.init_distributed_environment(world_size, rank, 'env://', rank, 'nccl')
-        vllm_dist.initialize_model_parallel(world_size, backend='nccl')
-        # setup EP
-        parallel_config = ParallelConfig(enable_expert_parallel = True)
-        with set_current_vllm_config(VllmConfig(parallel_config = parallel_config)):
-            model_config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
-            model = FusedOlmoeForCausalLM(config=model_config).eval()
-            model.load_weights(model_path, torch_dtype=torch.bfloat16)
-            if world_size > 1:
-                model.tensor_parallel(world_size)
-            if sample_params.enable_torch_compile:
-                model.forward = torch.compile(model.forward, mode='reduce-overhead', fullgraph=False, dynamic=True)
-            model = model.to(device)
-
-            dllm = init_generator(model, sample_params)
-            generate(dllm, model.device, req_q=q, res_q=res_q)
+    try:
+        _sglang_llada2_server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port)
     except Exception as e:
         error_msg = traceback.format_exc()
         logger.error(f"[SERVER PROCESS {rank} ERROR]: {error_msg}")
         if error_q is not None:
             try:
                 error_q.put(error_msg)
-            except (OSError, ValueError):
-                pass  
-        raise
-    # TODO(zhengda) we should destroy the distributed environment. However, the function hangs if TP/EP is turned on.
-    #vllm_dist.destroy_distributed_environment()
+            except:
+                logger.error(f"[ERROR_Q exception in {rank}].")
 
-def server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port, error_q=None):
+def _sglang_llada2_server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port):
+    torch.cuda.set_device(gpu_id)
+    device = torch.device(gpu_id)
+    logger.info(f'start v2 server. server port: {master_port}')
+
+    os.environ['MASTER_ADDR'] = 'localhost'
+    os.environ['MASTER_PORT'] = str(master_port)
+    from sglang.srt import distributed
+    distributed.init_distributed_environment(world_size, rank, 'env://', rank, 'nccl')
+    distributed.initialize_model_parallel(world_size, world_size, 1, backend='nccl')
+    from sglang.srt.server_args import ServerArgs
+    from sglang.srt.layers.moe import initialize_moe_config
+    from dinfer.model.modeling_llada2_moe_sglang import LLaDA2SGLangLM
+    from dinfer.decoding.diffusion_runner import ModelRunner
+    from sglang.srt.layers.dp_attention import initialize_dp_attention
+    model_config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+    server_args = ServerArgs(model_path=model_path, enable_dp_attention=True, trust_remote_code=True, tp_size=world_size, dp_size = 1, pp_size = 1)
     try:
-        torch.cuda.set_device(gpu_id)
-        device = torch.device(gpu_id)
+        from sglang.srt.server_args import set_global_server_args_for_scheduler
+    except ImportError:
+        pass
+    else:
+        set_global_server_args_for_scheduler(server_args)
+    initialize_dp_attention(
+        server_args=server_args,
+        model_config=model_config,
+    )
+    initialize_moe_config(server_args)
+    model = LLaDA2SGLangLM(config=model_config, expert_map_path='.').eval()
+    torch.set_default_dtype(torch.bfloat16)
+    model.load_weights(model_path, device=device)
+    initialize_moe_config(server_args)
+    
+    
+    model = model.to(device)
+    max_length = sample_params.max_length
+    model = ModelRunner(model, device, server_args=server_args, max_length=max_length, enable_compile=sample_params.enable_torch_compile)
 
-        os.environ['MASTER_ADDR'] = '127.0.0.1'
-        os.environ['MASTER_PORT'] = str(master_port)
-        dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
+    dllm = init_generator(model, sample_params, backend='sglang', max_length=max_length)
+    generate(dllm, model.device, req_q=q, res_q=res_q)
 
-        config = AutoConfig.from_pretrained(model_path)
-        config.flash_attention = True
-        model = LLaDAModelLM.from_pretrained(model_path, torch_dtype=torch.bfloat16, config=config).eval()
+def moe_server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port, error_q=None):
+    try:
+        _moe_server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port)
+    except Exception as e:
+        error_msg = traceback.format_exc()
+        logger.error(f"[SERVER PROCESS {rank} ERROR]: {error_msg}")
+        if error_q is not None:
+            try:
+                error_q.put(error_msg)
+            except:
+                logger.error(f"[ERROR_Q exception in {rank}].")
+
+def _moe_server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port):
+    torch.cuda.set_device(gpu_id)
+    device = torch.device(gpu_id)
+    logger.info(f'start MOE server. server port: {master_port}')
+
+    os.environ['MASTER_ADDR'] = 'localhost'
+    os.environ['MASTER_PORT'] = str(master_port)
+    vllm_dist.init_distributed_environment(world_size, rank, 'env://', rank, 'nccl')
+    vllm_dist.initialize_model_parallel(world_size, backend='nccl')
+    # setup EP
+    parallel_config = ParallelConfig(enable_expert_parallel = True)
+    with set_current_vllm_config(VllmConfig(parallel_config = parallel_config)):
+        model_config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+        model = FusedOlmoeForCausalLM(config=model_config).eval()
+        model.load_weights(model_path, torch_dtype=torch.bfloat16)
         if world_size > 1:
-            model.tensor_parallel(rank, world_size)
+            model.tensor_parallel(world_size)
         if sample_params.enable_torch_compile:
             model.forward = torch.compile(model.forward, mode='reduce-overhead', fullgraph=False, dynamic=True)
         model = model.to(device)
@@ -231,16 +210,41 @@ def server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q
         dllm = init_generator(model, sample_params)
         generate(dllm, model.device, req_q=q, res_q=res_q)
 
-        dist.destroy_process_group()
+    # TODO(zhengda) we should destroy the distributed environment. However, the function hangs if TP/EP is turned on.
+    #vllm_dist.destroy_distributed_environment()
+
+def server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port, error_q=None):
+    try:
+        _server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port)
     except Exception as e:
         error_msg = traceback.format_exc()
         logger.error(f"[SERVER PROCESS {rank} ERROR]: {error_msg}")
         if error_q is not None:
             try:
                 error_q.put(error_msg)
-            except (OSError, ValueError):
-                pass 
-        raise
+            except:
+                logger.error(f"[ERROR_Q exception in {rank}].")
+
+def _server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port
+    device = torch.device(gpu_id)
+
+    os.environ['MASTER_ADDR'] = '127.0.0.1'
+    os.environ['MASTER_PORT'] = str(master_port)
+    dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
+
+    config = AutoConfig.from_pretrained(model_path)
+    config.flash_attention = True
+    model = LLaDAModelLM.from_pretrained(model_path, torch_dtype=torch.bfloat16, config=config).eval()
+    if world_size > 1:
+        model.tensor_parallel(rank, world_size)
+    if sample_params.enable_torch_compile:
+        model.forward = torch.compile(model.forward, mode='reduce-overhead', fullgraph=False, dynamic=True)
+    model = model.to(device)
+
+    dllm = init_generator(model, sample_params)
+    generate(dllm, model.device, req_q=q, res_q=res_q)
+
+    dist.destroy_process_group()
 
 class ServerGroup:
     def __init__(self):
@@ -339,7 +343,7 @@ class ServerHandle:
     def get_responses(self, timeout=None):
         res = []
         for group in self.groups:
-            res.append(group.get_response(timeout=timeout))  # 传递 timeout
+            res.append(group.get_response(timeout=timeout)) 
         return res
 
     def start_server(self, model_path, model_type, sample_params, server_port, num_gpus, dp_size, tpep_size, backend):
@@ -383,7 +387,7 @@ class DiffusionLLMServing:
     num_gpus : int
         The number of GPUs used for parallel computation.
     """
-    def __init__(self, model, model_type='llada2', sample_params=None, server_port=12345, num_gpus=None, dp_size=None, tpep_size=None, backend='sglang'):
+    def __init__(self, model, model_type='llada2', sample_params=None, server_port=12345, num_gpus=None, dp_size=None, tpep_size=None, backend='sglang', timeout =None):
         if sample_params is None:
             sample_params = SamplingParams()
         self.sample_params = sample_params
@@ -397,8 +401,9 @@ class DiffusionLLMServing:
         if not handle.is_running():
             handle.start_server(model, model_type, sample_params, server_port, num_gpus, dp_size, tpep_size, backend)
         self.num_forwards = 0
+        self.timeout = timeout
 
-    def generate(self, prompts, gen_length=128, block_length=128, timeout=None):
+    def generate(self, prompts, gen_length=128, block_length=128):
         ''' Generate tokens with diffusion iterations.
 
         Parameters:
@@ -417,7 +422,7 @@ class DiffusionLLMServing:
         '''
         prompts = prompts.cpu()
         handle.add_requests((prompts, gen_length, block_length))
-        rets = handle.get_responses(timeout=timeout)
+        rets = handle.get_responses(timeout=self.timeout)
         max_len = max([tensor.shape[1] for (tensor, _) in rets])
         res = torch.zeros(len(rets), max_len, dtype=rets[0][0].dtype)
         res[:] = self.sample_params.eos_id
