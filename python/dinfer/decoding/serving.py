@@ -10,11 +10,11 @@ from transformers import AutoConfig
 from vllm.config import ParallelConfig
 from vllm.config import VllmConfig, set_current_vllm_config, get_current_vllm_config
 
-from dinfer.decoding.parallel_strategy import ThresholdParallelDecoder, CreditThresholdParallelDecoder, HierarchyDecoder
-from dinfer.decoding.utils import KVCacheFactory, BlockIteratorFactory
-from dinfer.decoding.generate_uniform import IterSmoothWithVicinityCacheDiffusionLLM, IterSmoothDiffusionLLM, VicinityCacheDiffusionLLM, BlockWiseDiffusionLLM, BlockDiffusionLLM
-from dinfer.model.modeling_fused_olmoe import FusedOlmoeForCausalLM
-from dinfer.model.modeling_llada import LLaDAModelLM
+from .parallel_strategy import ThresholdParallelDecoder, CreditThresholdParallelDecoder, HierarchyDecoder
+from .utils import KVCacheFactory, BlockIteratorFactory
+from .generate_uniform import IterSmoothWithVicinityCacheDiffusionLLM, IterSmoothDiffusionLLM, VicinityCacheDiffusionLLM, BlockWiseDiffusionLLM, BlockDiffusionLLM
+from ..model.modeling_fused_olmoe import FusedOlmoeForCausalLM
+from ..model.modeling_llada import LLaDAModelLM
 
 logger = logging.getLogger(__name__)
 
@@ -145,8 +145,8 @@ def _sglang_llada2_server_process(model_path, sample_params, world_size, rank, g
     distributed.initialize_model_parallel(world_size, world_size, 1, backend='nccl')
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.layers.moe import initialize_moe_config
-    from dinfer.model.modeling_llada2_moe_sglang import LLaDA2SGLangLM
-    from dinfer.decoding.diffusion_runner import ModelRunner
+    from ..model.modeling_llada2_moe_sglang import LLaDA2SGLangLM
+    from .diffusion_runner import ModelRunner
     from sglang.srt.layers.dp_attention import initialize_dp_attention
     model_config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
     server_args = ServerArgs(model_path=model_path, enable_dp_attention=True, trust_remote_code=True, tp_size=world_size, dp_size = 1, pp_size = 1)
