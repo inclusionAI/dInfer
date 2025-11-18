@@ -57,7 +57,7 @@ def generate_test(*args, tout=10,  **kwargs):
             break
         else:
             input_ids, gen_len, block_len = data
-        time.sleep(tout)
+        raise RuntimeError
 
 
 def init_sglang_dist():

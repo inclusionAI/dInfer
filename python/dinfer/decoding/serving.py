@@ -330,7 +330,11 @@ class ServerHandle:
     def get_responses(self, timeout=None):
         res = []
         for group in self.groups:
-            res.append(group.get_response(timeout=timeout))
+            g_res = group.get_response(timeout=timeout)
+            if isinstance(g_res, Exception):
+                raise g_res
+            else:
+                res.append(g_res)
         return res
 
     def start_server(self, model_path, model_type, sample_params, server_port, num_gpus, dp_size, tpep_size, backend):
@@ -374,7 +378,7 @@ class DiffusionLLMServing:
     num_gpus : int
         The number of GPUs used for parallel computation.
     """
-    def __init__(self, model, model_type='llada2', sample_params=None, server_port=12345, num_gpus=None, dp_size=None, tpep_size=None, backend='sglang', timeout =None):
+    def __init__(self, model, model_type='llada2', sample_params=None, server_port=12345, num_gpus=None, dp_size=None, tpep_size=None, backend='sglang', timeout = None):
         if sample_params is None:
             sample_params = SamplingParams()
         self.sample_params = sample_params
@@ -410,10 +414,6 @@ class DiffusionLLMServing:
         prompts = prompts.cpu()
         handle.add_requests((prompts, gen_length, block_length))
         rets = handle.get_responses(timeout=self.timeout)
-        for item in rets:
-            if isinstance(item, Exception):
-                raise item
-        
         max_len = max([tensor.shape[1] for (tensor, _) in rets])
         res = torch.zeros(len(rets), max_len, dtype=rets[0][0].dtype)
         res[:] = self.sample_params.eos_id
