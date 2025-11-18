@@ -10,11 +10,11 @@ from transformers import AutoConfig
 from vllm.config import ParallelConfig
 from vllm.config import VllmConfig, set_current_vllm_config, get_current_vllm_config
 
-from .parallel_strategy import ThresholdParallelDecoder, CreditThresholdParallelDecoder, HierarchyDecoder
-from .utils import KVCacheFactory, BlockIteratorFactory
-from .generate_uniform import IterSmoothWithVicinityCacheDiffusionLLM, IterSmoothDiffusionLLM, VicinityCacheDiffusionLLM, BlockWiseDiffusionLLM, BlockDiffusionLLM
-from ..model.modeling_fused_olmoe import FusedOlmoeForCausalLM
-from ..model.modeling_llada import LLaDAModelLM
+from dinfer.decoding.parallel_strategy import ThresholdParallelDecoder, CreditThresholdParallelDecoder, HierarchyDecoder
+from dinfer.decoding.utils import KVCacheFactory, BlockIteratorFactory
+from dinfer.decoding.generate_uniform import IterSmoothWithVicinityCacheDiffusionLLM, IterSmoothDiffusionLLM, VicinityCacheDiffusionLLM, BlockWiseDiffusionLLM, BlockDiffusionLLM
+from dinfer.model.modeling_fused_olmoe import FusedOlmoeForCausalLM
+from dinfer.model.modeling_llada import LLaDAModelLM
 
 logger = logging.getLogger(__name__)
 
@@ -261,9 +261,8 @@ class ServerGroup:
     def get_response(self, timeout=None):
         for i, eq in enumerate(self.error_qs):
             try:
-                if not eq.empty():
-                    error_msg = eq.get_nowait()
-                    self._handle_error(f"Worker {i} failed: {error_msg}")
+                error_msg = eq.get_nowait()
+                self._handle_error(f"Worker {i} failed: {error_msg}")
             except Empty:
                 pass
 
@@ -271,7 +270,6 @@ class ServerGroup:
             return self.res_q.get(timeout=timeout)
         except Empty:
             self._handle_error("Response timeout - possible hang or crash.")
-            raise RuntimeError("Inference timed out or worker crashed.")
 
     def _handle_error(self, msg):
         logger.error(f"[FATAL ERROR] {msg}")
@@ -341,7 +339,7 @@ class ServerHandle:
     def get_responses(self, timeout=None):
         res = []
         for group in self.groups:
-            res.append(group.get_response(timeout=timeout)) 
+            res.append(group.get_response(timeout=timeout))
         return res
 
     def start_server(self, model_path, model_type, sample_params, server_port, num_gpus, dp_size, tpep_size, backend):
@@ -363,7 +361,6 @@ class ServerHandle:
             group.stop_running()
         self.groups = []
 
-handle = ServerHandle()
 
 class DiffusionLLMServing:
     """ Serving dLLM inference.
@@ -386,6 +383,8 @@ class DiffusionLLMServing:
         The number of GPUs used for parallel computation.
     """
     def __init__(self, model, model_type='llada2', sample_params=None, server_port=12345, num_gpus=None, dp_size=None, tpep_size=None, backend='sglang', timeout =None):
+        handle = ServerHandle()
+        self.handle = handle
         if sample_params is None:
             sample_params = SamplingParams()
         self.sample_params = sample_params
@@ -419,8 +418,8 @@ class DiffusionLLMServing:
             The generation results of different lengths are padded with EOS.
         '''
         prompts = prompts.cpu()
-        handle.add_requests((prompts, gen_length, block_length))
-        rets = handle.get_responses(timeout=self.timeout)
+        self.handle.add_requests((prompts, gen_length, block_length))
+        rets = self.handle.get_responses(timeout=self.timeout)
         max_len = max([tensor.shape[1] for (tensor, _) in rets])
         res = torch.zeros(len(rets), max_len, dtype=rets[0][0].dtype)
         res[:] = self.sample_params.eos_id
@@ -435,4 +434,4 @@ class DiffusionLLMServing:
     def stop_serving(self):
         """ Stop model serving.
         """
-        handle.stop_running()
+        self.handle.stop_running()
