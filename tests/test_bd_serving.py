@@ -60,32 +60,6 @@ def generate_test(*args, tout=10,  **kwargs):
         time.sleep(tout)
 
 
-class DiffusionLLMServing_test(DiffusionLLMServing):
-    def generate_test(self, prompts, gen_length=128, block_length=128):
-        prompts = prompts.cpu()
-        self.handle.add_requests((prompts, gen_length, block_length))
-        rets = self.handle.get_responses(timeout=self.timeout)
-
-        for item in rets:
-            if isinstance(item, Exception):
-                return item
-
-class ServerGroup_test(ServerGroup):
-    def get_response(self, timeout=None):
-        for i, eq in enumerate(self.error_qs):
-            try:
-                error_msg = eq.get_nowait()
-                self._handle_error(f"Worker {i} failed: {error_msg}")
-            except Empty:
-                pass
-
-        try:
-            return self.res_q.get(timeout=timeout)
-        except Empty:
-            print(f"[FATAL ERROR] Response timeout - possible hang or crash.")
-            return RuntimeError("Inference timed out or worker crashed.")
-
-
 def init_sglang_dist():
   torch.cuda.set_device(gpu_id)
 
@@ -176,8 +150,6 @@ def run_bd_serving(use_kvcache):
 
 
 def run_bd_serving_error(use_kvcache):
-  serving.generate = generate_test
-  serving.ServerGroup = ServerGroup_test
   with open(sample_path, "r") as f:
     samples = json.load(f)
     
@@ -185,7 +157,7 @@ def run_bd_serving_error(use_kvcache):
     sample_params = SamplingParams(threshold=0.9, cache='prefix', temperature=0., early_stop=True, cont_weight=0, prefix_look=0, 
             after_look=0, warmup_steps=0, enable_torch_compile=True, mask_id=156895, eos_id=156892, parallel_decoding='threshold', 
             use_credit=False, use_bd=True, max_length=2048)
-    dllm_server = DiffusionLLMServing_test(model_path, model_type='llada2-mini', sample_params=sample_params, server_port=40567, num_gpus=4, dp_size=1, tpep_size=4, backend='sglang',
+    dllm_server = DiffusionLLMServing(model_path, model_type='llada2-mini', sample_params=sample_params, server_port=40567, num_gpus=4, dp_size=1, tpep_size=4, backend='sglang',
                                      timeout=tout)
 
     ans = []
@@ -196,14 +168,14 @@ def run_bd_serving_error(use_kvcache):
       input_ids = tokenizer(prompt)['input_ids']
       input_ids = torch.tensor(input_ids).to(device)
 
-
-      out = dllm_server.generate_test(input_ids, gen_length=128, block_length=128) # return the error type in server group
-      if isinstance(out, Exception):
-          if isinstance(out, RuntimeError):
-            return
-          else:
-            raise ValueError("The return should be RuntimeError")
-      
+      try:
+        out = dllm_server.generate(input_ids, gen_length=128, block_length=128) # return the error type in server group
+      except Exception as e:
+        if isinstance(e, RuntimeError):
+          dllm_server.stop_serving()
+          return
+        else:
+          raise ValueError("The return should be RuntimeError")
       new_ans = tokenizer.decode(out[0, input_ids.shape[1]:], skip_special_tokens=True)
       
       ans.append(new_ans)
@@ -221,5 +193,3 @@ if __name__ == '__main__':
   # ans = run_bd_serving(use_kvcache=True) # using serving to generate response.
   # model = init_sglang_dist() # test the init of sglang model.
   ans = run_bd_serving_error(use_kvcache=True) # with code with error capture. When timeout, the process will return runtime error.
-
-  # dist.destroy_process_group()

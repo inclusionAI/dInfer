@@ -129,7 +129,7 @@ def sglang_llada2_server_process(model_path, sample_params, world_size, rank, gp
         logger.error(f"[SERVER PROCESS {rank} ERROR]: {error_msg}")
         if error_q is not None:
             try:
-                error_q.put(error_msg)
+                error_q.put((e, error_msg))
             except:
                 logger.error(f"[ERROR_Q exception in {rank}].")
 
@@ -182,7 +182,7 @@ def moe_server_process(model_path, sample_params, world_size, rank, gpu_id, q, r
         logger.error(f"[SERVER PROCESS {rank} ERROR]: {error_msg}")
         if error_q is not None:
             try:
-                error_q.put(error_msg)
+                error_q.put((e, error_msg))
             except:
                 logger.error(f"[ERROR_Q exception in {rank}].")
 
@@ -221,7 +221,7 @@ def server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q
         logger.error(f"[SERVER PROCESS {rank} ERROR]: {error_msg}")
         if error_q is not None:
             try:
-                error_q.put(error_msg)
+                error_q.put((e, error_msg))
             except:
                 logger.error(f"[ERROR_Q exception in {rank}].")
 
@@ -260,21 +260,20 @@ class ServerGroup:
 
     def get_response(self, timeout=None):
         for i, eq in enumerate(self.error_qs):
-            try:
-                error_msg = eq.get_nowait()
-                self._handle_error(f"Worker {i} failed: {error_msg}")
-            except Empty:
-                pass
-
+            if not eq.empty():
+                (e, error_msg) = eq.get_nowait()
+                print(f"Worker {i} failed: {error_msg}")
+                return e
         try:
             return self.res_q.get(timeout=timeout)
         except Empty:
-            self._handle_error("Response timeout - possible hang or crash.")
+            print(f"[FATAL ERROR] Response timeout - possible hang or crash.")
+            return RuntimeError("Inference timed out or worker crashed.")
 
-    def _handle_error(self, msg):
-        logger.error(f"[FATAL ERROR] {msg}")
-        self.stop_running()
-        raise RuntimeError(msg)
+    # def _handle_error(self, msg):
+    #     logger.error(f"[FATAL ERROR] {msg}")
+    #     self.stop_running()
+    #     raise RuntimeError(msg)
 
     def start_server(self, model_path, model_type, sample_params, server_port, gpus, backend):
         ctx = mp.get_context('spawn')
@@ -310,17 +309,9 @@ class ServerGroup:
         return len(self.procs) != 0
 
     def stop_running(self):
-        for q in self.req_qs:
-            q.put('stop', block=False)
-            
         for p in self.procs:
-            if p.is_alive():
-                p.join(timeout=5)
-                if p.is_alive():
-                    logger.warning(f"Force kill process {p.pid}")
-                    p.kill()
-                    p.join()
-
+            p.kill()
+            p.join()
         self.procs = []
         self.req_qs = []
         self.error_qs = [] 
@@ -361,6 +352,7 @@ class ServerHandle:
             group.stop_running()
         self.groups = []
 
+handle = ServerHandle()
 
 class DiffusionLLMServing:
     """ Serving dLLM inference.
@@ -383,8 +375,6 @@ class DiffusionLLMServing:
         The number of GPUs used for parallel computation.
     """
     def __init__(self, model, model_type='llada2', sample_params=None, server_port=12345, num_gpus=None, dp_size=None, tpep_size=None, backend='sglang', timeout =None):
-        handle = ServerHandle()
-        self.handle = handle
         if sample_params is None:
             sample_params = SamplingParams()
         self.sample_params = sample_params
@@ -418,8 +408,12 @@ class DiffusionLLMServing:
             The generation results of different lengths are padded with EOS.
         '''
         prompts = prompts.cpu()
-        self.handle.add_requests((prompts, gen_length, block_length))
-        rets = self.handle.get_responses(timeout=self.timeout)
+        handle.add_requests((prompts, gen_length, block_length))
+        rets = handle.get_responses(timeout=self.timeout)
+        for item in rets:
+            if isinstance(item, Exception):
+                raise item
+        
         max_len = max([tensor.shape[1] for (tensor, _) in rets])
         res = torch.zeros(len(rets), max_len, dtype=rets[0][0].dtype)
         res[:] = self.sample_params.eos_id
@@ -434,4 +428,4 @@ class DiffusionLLMServing:
     def stop_serving(self):
         """ Stop model serving.
         """
-        self.handle.stop_running()
+        handle.stop_running()
