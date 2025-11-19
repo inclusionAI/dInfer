@@ -6,8 +6,8 @@ desc: dinfer-ut-h20-desc
 dima_id: 2025092500111185166
 
 # 机器规格配置
-cpu_num: 32
-mem: 800G
+cpu_num: 16
+mem: 200G
 disk: 200G
 gpu_type: h20-3e
 gpu_num: 4
@@ -25,7 +25,7 @@ runtime: pytorch
 enable_pcache_fuse: true
 
 # 镜像地址
-image: reg.docker.alibaba-inc.com/aii/aistudio:aistudio-214325878-3530701275-1763214837317
+image: reg.docker.alibaba-inc.com/aii/aistudio:aistudio-215029221-3230592435-1763524733828
 auto_data_stores: false
 source_root: ./
 enable_wait: false
