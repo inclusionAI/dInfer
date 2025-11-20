@@ -41,6 +41,6 @@ command:
   - git -C dInfer checkout -q FETCH_HEAD
   - cd dInfer
   - pip install . --no-deps
-  - pip install pytest-xdist
-  - pytest -n 3 --dist=loadfile tests/test_llada.py tests/test_wo_model.py tests/test_llada_moe.py
-  - pytest -n 1 --dist=loadfile tests/test_bd.py
+  - pytest -v -n 3 --dist=loadfile tests/test_llada.py tests/test_wo_model.py tests/test_llada_moe.py
+  - pytest -v tests/test_bd.py
+  - python -v tests/test_serving.py
