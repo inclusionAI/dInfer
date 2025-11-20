@@ -42,4 +42,5 @@ command:
   - cd dInfer
   - pip install . --no-deps
   - pip install pytest-xdist
-  - pytest -n 4 --dist=loadfile tests/test_llada.py tests/test_wo_model.py tests/test_llada_moe.py tests/test_bd.py
+  - pytest -n 3 --dist=loadfile tests/test_llada.py tests/test_wo_model.py tests/test_llada_moe.py
+  - pytest -n 1 --dist=loadfile tests/test_bd.py
