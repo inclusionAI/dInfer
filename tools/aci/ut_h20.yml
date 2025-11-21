@@ -40,7 +40,7 @@ command:
   - git -C dInfer fetch --depth 1 origin ${{commit_id}}
   - git -C dInfer checkout -q FETCH_HEAD
   - cd dInfer
-  - pip install . --no-deps
-  - pytest -v -n 3 --dist=loadfile tests/test_llada.py tests/test_wo_model.py tests/test_llada_moe.py
-  - pytest -v tests/test_bd.py
-  - python -v tests/test_serving.py
+  - pip install -e . --no-deps
+  - pytest -n 3 --dist=loadfile tests/test_llada.py tests/test_wo_model.py tests/test_llada_moe.py
+  - pytest tests/test_bd.py
+  - pytest tests/test_serving.py
