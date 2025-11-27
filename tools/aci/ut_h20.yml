@@ -25,7 +25,7 @@ runtime: pytorch
 enable_pcache_fuse: true
 
 # 镜像地址
-image: reg.docker.alibaba-inc.com/aii/aistudio:aistudio-215029221-3230592435-1763529718119
+image: reg.docker.alibaba-inc.com/aii/aistudio:aistudio-218770630-1908814969-1764234552500
 auto_data_stores: false
 source_root: ./
 enable_wait: false
@@ -41,6 +41,7 @@ command:
   - git -C dInfer checkout -q FETCH_HEAD
   - cd dInfer
   - pip install -e . --no-deps
+  - pytest tests/test_bd_serving_tpep.py
   - pytest -n 3 --dist=loadfile tests/test_llada.py tests/test_wo_model.py tests/test_llada_moe.py
   - pytest tests/test_bd.py
   - pytest tests/test_serving.py
