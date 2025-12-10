@@ -465,7 +465,7 @@ class RotaryEmbedding(nn.Module):
             return pos_sin[:, :, :seq_len, :].clone(), pos_cos[:, :, :seq_len, :].clone()
 
         with torch.autocast(device.type, enabled=False):
-            dim = self.config.d_model // self.config.n_heads // self.tp_size
+            dim = self.config.d_model // self.config.n_heads
             inv_freq = 1.0 / (self.rope_theta ** (torch.arange(0, dim, 2, device=device, dtype=torch.float) / dim))
             seq = torch.arange(seq_len, device=device, dtype=torch.float)
             freqs = einsum("i , j -> i j", seq, inv_freq)
