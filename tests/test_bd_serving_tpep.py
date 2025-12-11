@@ -51,7 +51,7 @@ def test_bd_tpep():
     sample_params1 = SamplingParams(threshold=0.9, cache='prefix', temperature=0., early_stop=True, cont_weight=0, prefix_look=0, 
             after_look=0, warmup_steps=0, enable_torch_compile=True, mask_id=156895, eos_id=156892, parallel_decoding='threshold', 
             use_credit=False, use_bd=True, max_length=2048, ep_size=1)
-    dllm_server1 = DiffusionLLMServing(model_path, model_type='llada2-mini', sample_params=sample_params1, server_port=40570, num_gpus=4, dp_size=1, tpep_size=4, backend='sglang')
+    dllm_server1 = DiffusionLLMServing(model_path, model_type='llada2-mini', sample_params=sample_params1, server_port=40570, num_gpus=4, dp_size=1, tpep_size=4, backend='sglang', timeout=600)
 
 
     ans1 = []
@@ -72,7 +72,7 @@ def test_bd_tpep():
     sample_params2 = SamplingParams(threshold=0.9, cache='prefix', temperature=0., early_stop=True, cont_weight=0, prefix_look=0, 
             after_look=0, warmup_steps=0, enable_torch_compile=True, mask_id=156895, eos_id=156892, parallel_decoding='threshold', 
             use_credit=False, use_bd=True, max_length=2048, ep_size=4)
-    dllm_server2 = DiffusionLLMServing(model_path, model_type='llada2-mini', sample_params=sample_params2, server_port=40680, num_gpus=4, dp_size=1, tpep_size=4, backend='sglang')
+    dllm_server2 = DiffusionLLMServing(model_path, model_type='llada2-mini', sample_params=sample_params2, server_port=40680, num_gpus=4, dp_size=1, tpep_size=4, backend='sglang', timeout=600)
     ans2 = []
     for sample in samples:
       prompt = [sample['question']]
@@ -90,7 +90,7 @@ def test_bd_tpep():
     sample_params3 = SamplingParams(threshold=0.9, cache='prefix', temperature=0., early_stop=True, cont_weight=0, prefix_look=0, 
             after_look=0, warmup_steps=0, enable_torch_compile=True, mask_id=156895, eos_id=156892, parallel_decoding='threshold', 
             use_credit=False, use_bd=True, max_length=2048, ep_size=4, prefilling_limit=32)
-    dllm_server3 = DiffusionLLMServing(model_path, model_type='llada2-mini', sample_params=sample_params3, server_port=40680, num_gpus=4, dp_size=1, tpep_size=4, backend='sglang')
+    dllm_server3 = DiffusionLLMServing(model_path, model_type='llada2-mini', sample_params=sample_params3, server_port=40680, num_gpus=4, dp_size=1, tpep_size=4, backend='sglang', timeout=600)
     ans3 = []
     for sample in samples:
       prompt = [sample['question']]
@@ -102,7 +102,7 @@ def test_bd_tpep():
       out3 = dllm_server3.generate(input_ids, gen_length=128, block_length=32)
       new_ans3 = tokenizer.decode(out3[0, input_ids.shape[1]:], skip_special_tokens=True)
       ans3.append(out3[0, input_ids.shape[1]:])
-    dllm_server2.stop_serving()
+    dllm_server3.stop_serving()
 
     for i in range(len(ans1)):
       matching_portion = (ans1[i] == ans2[i]).float().mean()

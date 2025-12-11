@@ -42,6 +42,7 @@ command:
   - cd dInfer
   - pip install -e . --no-deps
   - pytest tests/test_bd_serving_tpep.py
+  - pytest tests/test_bd_serving_batching.py
   - pytest -n 3 --dist=loadfile tests/test_llada.py tests/test_wo_model.py tests/test_llada_moe.py
   - pytest tests/test_bd.py
   - pytest tests/test_serving.py
