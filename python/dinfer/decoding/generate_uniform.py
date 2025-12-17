@@ -1087,7 +1087,6 @@ class BlockDiffusionLLM(DiffusionLLM):
                 break
         logger.info(f'The number of diffusion iterations: {self.num_forwards}')
         return x.get_generated_tokens()
-
     @ torch.no_grad()
     def dynamic_batching_generate(self, prompt, gen_length=128, block_length=128):
         ''' Generate tokens with dynamic batching
@@ -1205,3 +1204,343 @@ class BlockDiffusionLLM(DiffusionLLM):
         logger.info(f'The number of diffusion iterations: {self.num_forwards}')
         return x.get_generated_tokens()
 
+
+# ============================================================================
+# SGLang-based implementations for better KV-cache management and CUDA graph
+# ============================================================================
+
+class BlockDiffusionIterationSGLangKV:
+    """ SGLang KV-cache management implementation of block diffusion iteration using ForwardBatch.
+    
+    This version uses SGLang's ForwardBatch for better KV-cache management and 
+    CUDA graph compatibility.
+    """
+    def __init__(self):
+        self.num_forwards = 0
+        self.cache_updates = 0
+        self.iter_no = 0
+
+    def forward(self, model, decoder, x, kv_cache, block, block_loc, block_id, pos_ids, attn_mask, forward_batch):
+        """ Decode tokens in a forward run on a block using SGLang's ForwardBatch.
+
+        Parameters
+        ----------
+        model : ModelRunner
+            The model runner with SGLang support
+        decoder : ParallelDecoder
+            The decoder
+        x : TokenArray
+            The input tokens. The decoded tokens are also stored in this array.
+        kv_cache: SGLangKVCache
+            The SGLang KV-cache
+        block : torch.Tensor
+            The input IDs of the tokens in the current decoding block.
+        block_loc : BlockLoc
+            The start and the end of the location of the decoding block.
+        block_id : int
+            The block ID
+        pos_ids: torch.Tensor
+            The position IDs of all the tokens.
+        attn_mask: torch.Tensor
+            The attention mask of all the tokens.
+        forward_batch: ForwardBatch
+            The SGLang ForwardBatch for the current iteration (required for SGLang KV-cache management)
+        """
+        # SGLang KV-cache management - ForwardBatch is required
+        assert forward_batch is not None, "forward_batch is required for SGLang KV-cache management"
+        output = model(
+            input_ids=forward_batch.input_ids,
+            position_ids=forward_batch.positions,
+            use_cache=True,
+            forward_batch=forward_batch,
+            attention_mask=attn_mask,
+        )
+        logits = output.logits
+        decoder.decode(logits, block_loc.start, block_loc.end, x)
+        self.num_forwards += 1
+        self.iter_no += 1
+        return output
+
+
+class BlockDiffusionRunnerSGLangKV(BlockRunner):
+    """ SGLang KV-cache management version of BlockDiffusionRunner using ForwardBatch.
+    
+    This runner uses SGLang's ForwardBatch and KV-cache management for improved
+    performance and CUDA graph compatibility.
+    """
+    def __init__(self, diff_iteration, early_stop, maximum_unroll, expected_tpf):
+        super().__init__(diff_iteration, early_stop, maximum_unroll, expected_tpf)
+
+    def prefill(self, model, block, kv_cache, pos_ids, attn_mask):
+        """ Prefill for KV Cache using SGLang's ForwardBatch.
+        
+        Parameters
+        ----------
+        model : ModelRunner
+            The model runner with SGLang KV-cache management support
+        block : torch.Tensor
+            The input IDs of the tokens in the prefilling range.
+        kv_cache: SGLangKVCache
+            The SGLang KV-cache
+        pos_ids: torch.Tensor
+            The position IDs of the tokens in the prefilling range.
+        attn_mask: torch.Tensor
+            The attention mask of the tokens in the prefilling range.
+        """
+        if kv_cache is None:
+            return
+        
+        assert hasattr(kv_cache, "build_prefill_batch"), "KV-cache must support build_prefill_batch for SGLang KV-cache management"
+        forward_batch = kv_cache.build_prefill_batch(
+            block.clone(memory_format=torch.contiguous_format),
+            pos_ids[:, : block.shape[1]].clone(memory_format=torch.contiguous_format),
+        )
+        model(
+            input_ids=block.clone(memory_format=torch.contiguous_format),
+            position_ids=pos_ids[:, : block.shape[1]].clone(
+                memory_format=torch.contiguous_format
+            ),
+            use_cache=True,
+            attention_mask=attn_mask,
+            forward_batch=forward_batch,
+        )
+        self.diff_iteration.num_forwards += 1
+        self.diff_iteration.iter_no += 1
+
+    def chunked_prefill(self, model, block, kv_cache, pos_ids, attn_mask, block_start, block_end):
+        """ Chunked prefill a single block for KV Cache using SGLang's ForwardBatch.
+        
+        This method supports incremental block-by-block prefill.
+        
+        Parameters
+        ----------
+        model : ModelRunner
+            The model runner with SGLang KV-cache management support
+        block_tokens : torch.Tensor
+            The input IDs of the tokens in the current prefilling block.
+        kv_cache: SGLangKVCache
+            The SGLang KV-cache
+        pos_ids: torch.Tensor
+            The position IDs of the tokens in the current prefilling block.
+        attn_mask: torch.Tensor
+            The attention mask (should cover from 0 to block_end).
+        block_start: int
+            The start position of the current block.
+        block_end: int
+            The end position of the current block.
+        """
+        if kv_cache is None:
+            return
+        
+        assert hasattr(kv_cache, "build_chunked_batch"), "KV-cache must support build_chunked_batch for chunked prefill"
+        forward_batch = kv_cache.build_chunked_batch(
+            block.clone(memory_format=torch.contiguous_format),
+            pos_ids.clone(memory_format=torch.contiguous_format),
+            block_start,
+            block_end,
+        )
+        model(
+            input_ids=block.clone(memory_format=torch.contiguous_format),
+            position_ids=pos_ids.clone(memory_format=torch.contiguous_format),
+            use_cache=True,
+            attention_mask=attn_mask,
+            forward_batch=forward_batch,
+        )
+        self.diff_iteration.num_forwards += 1
+        self.diff_iteration.iter_no += 1
+
+    def decode(self, model, decoder, x, kv_cache, block, block_loc, block_id, pos_ids, attn_mask):
+        """ Decode all tokens in a block using SGLang's ForwardBatch.
+
+        Parameters
+        ----------
+        model : ModelRunner
+            The model runner with SGLang KV-cache management support
+        decoder : ParallelDecoder
+            The decoder
+        x : TokenArray
+            The input tokens. The decoded tokens are also stored in this array.
+        kv_cache: SGLangKVCache
+            The SGLang KV-cache
+        block : torch.Tensor
+            The input IDs of the tokens in the current decoding block.
+        block_loc : BlockLoc
+            The start and the end of the location of the decoding block.
+        block_id : int
+            The block ID
+        pos_ids: torch.Tensor
+            The position IDs of all the tokens.
+        attn_mask: torch.Tensor
+            The attention mask of all the tokens. 
+        
+        Returns
+        -------
+        torch.Tensor : a bool tensor that indicates whether the sequences have finished decoding.
+        """
+        orig_x = x
+        seq_idx = torch.arange(x.batch_size, device=block.device)
+        seq_idx, x = select_undecoded(seq_idx, orig_x, x, block, block_loc, decoder.mask_id, writeback=False)
+        block = x[:, block_loc.start:block_loc.end]
+        batch_size = x.batch_size
+
+        # 只在block开始时构建一次ForwardBatch，后续只更新input_ids内容
+        assert kv_cache is not None and hasattr(kv_cache, "build_chunked_batch"), "KV-cache must support build_chunked_batch for SGLang KV-cache management"
+        forward_batch = kv_cache.build_chunked_batch(
+            block.clone(memory_format=torch.contiguous_format),
+            pos_ids[:, block_loc.start : block_loc.end].clone(
+                memory_format=torch.contiguous_format
+            ),
+            block_loc.start,
+            block_loc.end,
+        )
+
+        input_block_mask_number = 0
+        is_first_iteration = True
+        while (block == decoder.mask_id).sum() > 0:
+            unroll_k = int(max(min((block == decoder.mask_id).sum()//self.expected_tpf, self.maximum_unroll), 2))
+            for unroll_i in range(unroll_k):
+                input_block_mask_number = (block == decoder.mask_id).sum()
+                # 只更新input_ids内容，不重建整个ForwardBatch
+                forward_batch.input_ids.copy_(block)
+                # 第一次迭代需要完整初始化，后续迭代可以跳过attention metadata初始化
+                forward_batch.skip_attn_backend_init = not is_first_iteration
+                is_first_iteration = False
+                output = self.diff_iteration.forward(
+                    model,
+                    decoder,
+                    x,
+                    kv_cache,
+                    block,
+                    block_loc,
+                    block_id,
+                    pos_ids,
+                    attn_mask,
+                    forward_batch,
+                )
+            if batch_size > 1:
+                seq_idx, x = select_undecoded(seq_idx, orig_x, x, block, block_loc, decoder.mask_id, writeback=True)
+                block = x[:, block_loc.start:block_loc.end]
+                if len(seq_idx) == 0:
+                    break
+        
+        # Additional forward to update kvcache for the last decoding step in the current block
+        if input_block_mask_number > 0:
+            # 同样只更新input_ids
+            forward_batch.input_ids.copy_(block)
+            # 继续使用skip_attn_backend_init=True，因为仍在同一个block中
+            forward_batch.skip_attn_backend_init = True
+            model(
+                input_ids=forward_batch.input_ids,
+                position_ids=forward_batch.positions,
+                use_cache=True,
+                forward_batch=forward_batch,
+                attention_mask=attn_mask,
+            )
+            self.diff_iteration.num_forwards += 1
+            self.diff_iteration.iter_no += 1
+
+        eos_idx = torch.any(orig_x[:, block_loc.start:block_loc.end] == decoder.eos_id, dim=1)
+        if self.early_stop:
+            orig_x[eos_idx, block_loc.end:] = decoder.eos_id
+        return eos_idx
+
+
+class BlockDiffusionLLMSGLangKV(DiffusionLLM):
+    """ SGLang KV-cache management based Diffusion LLM inference.
+    
+    This implementation uses SGLang's ForwardBatch, memory pools, and attention backend
+    for better performance and CUDA graph support.
+
+    Parameters
+    ----------
+    model : ModelRunner
+        The ModelRunner with SGLang KV-cache management
+    decoder : ParallelDecoder
+        The decoder that decodes the tokens from the logits computed by the Transformer model
+    iterator_factory : IteratorFactory
+        The factory class that generates the iterator on the input token array.
+    cache_factory : KVCacheFactory
+        The KV-cache factory that generates SGLang-compatible KV-cache
+    early_stop : bool
+        Whether to stop early when EOS is encountered
+    maximum_unroll : int
+        Maximum number of iterations to unroll
+    expected_tpf : int
+        Expected tokens per forward
+    """
+    def __init__(self, model, decoder, iterator_factory, cache_factory, early_stop=True, maximum_unroll=4, expected_tpf=8):
+        self.model = model
+        self.decoder = decoder
+        self.iterator_factory = iterator_factory
+        self.cache_factory = cache_factory
+        self.diff_iteration = BlockDiffusionIterationSGLangKV()
+        self.block_runner = BlockDiffusionRunnerSGLangKV(self.diff_iteration, early_stop, maximum_unroll, expected_tpf)
+        self.early_stop = early_stop
+
+    @property
+    def num_forwards(self):
+        return self.diff_iteration.num_forwards
+
+    @property
+    def cache_updates(self):
+        return self.diff_iteration.cache_updates
+
+    @ torch.no_grad()
+    def generate(self, prompt, gen_length=128, block_length=128):
+        ''' Generate tokens with diffusion iterations block by block using SGLang KV-cache management.
+        '''
+        batch_size = prompt.shape[0]
+        prompt_length = prompt.shape[1]
+        num_blocks = (prompt_length + gen_length + block_length - 1) // block_length
+        total_length = num_blocks * block_length
+        new_gen_length = total_length - prompt_length
+
+        # Prepare block_mask and position IDs
+        block_mask = torch.tril(torch.ones(num_blocks, num_blocks, device=self.model.device))
+        bd_attn_mask = block_mask.repeat_interleave(block_length, dim=0)\
+                                        .repeat_interleave(block_length, dim=1).unsqueeze(0).repeat(batch_size, 1, 1)
+        pos_ids = torch.arange(total_length, device=self.model.device).unsqueeze(0).repeat(batch_size, 1)
+
+        x = TokenArray(prompt, new_gen_length, self.decoder.mask_id, self.decoder.eos_id, self.model.device)
+        it = self.iterator_factory.create(x, block_length)
+        prompt_length = it._get_first_block_start()
+        kv_cache = self.cache_factory.create(self.model) 
+
+        # Initialize KV cache with the total sequence length
+        assert kv_cache is not None and hasattr(kv_cache, "initialize"), "KV-cache must support initialize for SGLang KV-cache management"
+        kv_cache.initialize(batch_size, total_length)
+
+        # Chunked prefill for kv_cache - block by block
+        prefill_blocks = prompt_length // block_length
+        prefill_length = prefill_blocks * block_length
+        prefill_length = max(prefill_length, block_length)
+        
+        # Iterate over prefill blocks (from block 0 to num_prefill_blocks-1)
+        for prefill_block_id in range(prefill_blocks):
+            block_start = prefill_block_id * block_length
+            block_end = (prefill_block_id + 1) * block_length
+            block_tokens = x[:, block_start:block_end]
+            block_pos_ids = pos_ids[:, block_start:block_end]
+            block_attn_mask = bd_attn_mask[:, :block_end, :block_end]
+            self.block_runner.chunked_prefill(
+                self.model, 
+                block_tokens, 
+                kv_cache, 
+                block_pos_ids, 
+                block_attn_mask, 
+                block_start, 
+                block_end
+            )
+        
+        # We need to reset iter_no at the beginning of generating a sequence
+        self.diff_iteration.iter_no = 0
+        # Decode phase - iterator starts from first_block_start (after prefill)
+        for block_id, (block_loc, block) in enumerate(it):
+            self.decoder.block_init(block, block_id)
+            decode_compl = self.block_runner.decode(self.model, self.decoder, x, kv_cache, block, block_loc, block_id, pos_ids, bd_attn_mask)
+            if torch.all(decode_compl) and self.early_stop:
+                break
+        logger.info(f'The number of diffusion iterations: {self.num_forwards}')
+        if kv_cache is not None and hasattr(kv_cache, "release"):
+            kv_cache.release()
+        return x.get_generated_tokens()

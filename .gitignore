@@ -11,4 +11,5 @@ summary.csv
 confidential.yaml
 PythonJob*.wf
 *summary.csv
+python/dinfer.egg-info/
 
