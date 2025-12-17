@@ -111,7 +111,7 @@ from sglang.srt.layers.moe.token_dispatcher import DeepEPDispatcher
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.moe.utils import DeepEPMode
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.layers.radix_attention import RadixAttention, AttentionType
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -121,10 +121,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.cuda_graph_runner import get_is_capture_mode
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.models.utils import (
-    create_fused_set_kv_buffer_arg,
-    enable_fused_set_kv_buffer,
-)
+from sglang.srt.models.utils import enable_fused_set_kv_buffer, create_fused_set_kv_buffer_arg
 from sglang.srt.utils import add_prefix, is_cuda, is_non_idle_and_non_empty, make_layers
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 
@@ -149,6 +146,10 @@ class RMSNorm(nn.Module):
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         input_dtype = x.dtype
         if residual is not None:
+            # Handle shape mismatch: when x is 2D [bs*seq, h] and residual is 3D [bs, seq, h]
+            # Reshape x to match residual's shape (3D is preferred for downstream MLP)
+            if x.dim() == 2 and residual.dim() == 3:
+                x = x.view(residual.shape)
             x = x + residual
             residual = x
 
@@ -703,6 +704,7 @@ class LLaDA2Attention(nn.Module):
         config: PretrainedConfig,
         layer_id: int = 0,
         quant_config: Optional[QuantizationConfig] = None,
+        cache_mode: str = "naive",
         reduce_results: bool = True,
         prefix: str = "",
         alt_stream: Optional[torch.cuda.Stream] = None,
@@ -768,14 +770,36 @@ class LLaDA2Attention(nn.Module):
             self.rotary_dim = config.rotary_dim
         else:
             self.rotary_dim = self.head_dim
-        self.rotary_emb = get_rope(
-            self.head_dim,
-            rotary_dim=self.rotary_dim,
-            max_position=config.max_position_embeddings,
-            base=config.rope_theta,
-            rope_scaling=config.rope_scaling,
-            dtype=torch.float32,
-        )
+        
+        self.cache_mode = cache_mode
+        if self.cache_mode == "sglang":
+            self.rotary_emb = get_rope(
+                self.head_dim,
+                rotary_dim=self.rotary_dim,
+                max_position=config.max_position_embeddings,
+                base=config.rope_theta,
+                rope_scaling=config.rope_scaling,
+                dtype=torch.bfloat16
+            )
+            self.attn = RadixAttention(
+                self.num_heads,
+                self.head_dim,
+                self.scale,
+                num_kv_heads=self.num_kv_heads,
+                layer_id=layer_id,
+                attn_type=AttentionType.ENCODER_ONLY,
+                prefix=add_prefix("attn", prefix),
+            )
+        else:
+            self.rotary_emb = get_rope(
+                self.head_dim,
+                rotary_dim=self.rotary_dim,
+                max_position=config.max_position_embeddings,
+                base=config.rope_theta,
+                rope_scaling=config.rope_scaling,
+                dtype=torch.float32,
+            )
+            self.attn = None
 
         self.alt_stream = alt_stream
 
@@ -827,6 +851,7 @@ class LLaDA2Attention(nn.Module):
         replace_position: Optional[torch.LongTensor] = None,
         use_cache: Optional[bool] = None,
         attention_mask: Optional[torch.Tensor]=None,
+        forward_batch = None,
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states
@@ -838,60 +863,83 @@ class LLaDA2Attention(nn.Module):
         if self.use_qk_norm:
             q, k = self._apply_qk_norm(q, k)
         
+        if self.cache_mode == "sglang":
+            assert forward_batch is not None, "forward_batch is required for sglang kv-cache mode"
+        # Determine if we should use fused KV buffer for writing KV cache
+        use_fused_set_kv = self.cache_mode == "sglang" and enable_fused_set_kv_buffer(forward_batch)
+        
         # q, k = apply_rotary_pos_emb(q, k, *self.rotary_emb(positions), unsqueeze_dim=1)
         # print('rope:', positions.shape, q.shape, k.shape)
+        # Note: dInfer uses flatten(0,1) for q/k, so v must also be flattened to match
+        # Also ensure v is contiguous since it comes from split()
         q, k = self.rotary_emb(
             positions.flatten(),
             q.flatten(0, 1),
             k.flatten(0, 1),
-            fused_set_kv_buffer_arg=None,
+            fused_set_kv_buffer_arg=(
+                create_fused_set_kv_buffer_arg(
+                    value=v.flatten(0, 1).contiguous(),
+                    layer=self.attn,
+                    forward_batch=forward_batch,
+                )
+                if use_fused_set_kv
+                else None
+            ),
         )
         # print(2, q.shape, k.shape, v.shape, self.layer_id, replace_position)
 
-        q = q.view(bsz, -1, self.num_heads, self.head_dim).transpose(1, 2)
-        k = k.view(bsz, -1, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        v = v.view(bsz, -1, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        if self.cache_mode == "sglang":
+            attn_output = self.attn(
+                q,
+                k,
+                v,
+                forward_batch,
+                # When fused KV buffer is enabled, KV cache is already written in rotary_emb
+                save_kv_cache=bool(use_cache) and not use_fused_set_kv,
+            )
+            present_key_values = None
+        else:
+            q = q.view(bsz, -1, self.num_heads, self.head_dim).transpose(1, 2)
+            k = k.view(bsz, -1, self.num_kv_heads, self.head_dim).transpose(1, 2)
+            v = v.view(bsz, -1, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
-        present_key_values = None
-        if past_key_values is not None:
-            cache_k = past_key_values[0]
-            cache_v = past_key_values[1]
-            cache_length = cache_k.shape[2]
-            block_length = k.shape[2]
-            k = cache_k.slice_scatter(k, dim=2, start=cache_length - block_length, end=cache_length)
-            v = cache_v.slice_scatter(v, dim=2, start=cache_length - block_length, end=cache_length)
-            # k, v = past_key_values.update(k, v, self.layer_id, replace_position)
-        if use_cache:
-            present_key_values = (k, v)
+            present_key_values = None
+            if past_key_values is not None:
+                cache_k = past_key_values[0]
+                cache_v = past_key_values[1]
+                cache_length = cache_k.shape[2]
+                block_length = k.shape[2]
+                k = cache_k.slice_scatter(k, dim=2, start=cache_length - block_length, end=cache_length)
+                v = cache_v.slice_scatter(v, dim=2, start=cache_length - block_length, end=cache_length)
+                # k, v = past_key_values.update(k, v, self.layer_id, replace_position)
+            if use_cache:
+                present_key_values = (k, v)
+            
+            k, v = self._apply_repeat(k, v)
 
-        k, v = self._apply_repeat(k, v)
+            if attention_mask is not None:
+                if len(attention_mask.shape)==3:
+                    attention_mask = attention_mask.unsqueeze(1)
+            # This code is used to eliminate the impact of cache padding, but with vary cache length, the impact is 
+            # limited and has little drop in score. We leave it here for potential future use if there is accuracy issue
+            # key_padding_mask = (k.abs().sum(1, keepdim=True).sum(-1)>0.00001).unsqueeze(2).repeat(1, 1, q.shape[2], 1)
+            # if attention_mask is not None:
+            #     attention_mask = attention_mask & key_padding_mask
+            # else:
+            #     attention_mask = key_padding_mask
+            attn_output = torch.nn.functional.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=attention_mask,
+                dropout_p=0.0,
+                is_causal=False,
+            )
 
-        if attention_mask is not None:
-            if len(attention_mask.shape)==3:
-                attention_mask = attention_mask.unsqueeze(1)
-        # This code is used to eliminate the impact of cache padding, but with vary cache length, the impact is 
-        # limited and has little drop in score. We leave it here for potential future use if there is accuracy issue
-        # if past_key_values is not None:
-        #     key_padding_mask = (k.abs().sum(1, keepdim=True).sum(-1)>1e-9).unsqueeze(2).repeat(1, 1, q.shape[2], 1)
-        #     if attention_mask is not None:
-        #         attention_mask = attention_mask & key_padding_mask
-        #     else:
-        #         attention_mask = key_padding_mask
-        attn_output = torch.nn.functional.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            attn_mask=attention_mask,
-            dropout_p=0.0,
-            is_causal=False,
-        )
-
-        attn_output = attn_output.transpose(1, 2).contiguous()
-        attn_output = attn_output.reshape(bsz, q_len, -1)
-        # print(5, attn_output.shape)
+            attn_output = attn_output.transpose(1, 2).contiguous()
+            attn_output = attn_output.reshape(bsz, q_len, -1)
 
         attn_output, _ = self.dense(attn_output)
-        # print(6, attn_output.shape)
         return attn_output, present_key_values
 
 
@@ -901,6 +949,7 @@ class LLaDA2Block(nn.Module):
         config: PretrainedConfig,
         layer_id: int = 0,
         quant_config: Optional[QuantizationConfig] = None,
+        cache_mode: str = "naive",
         prefix: str = "",
         alt_stream: Optional[torch.cuda.Stream] = None,
     ):
@@ -913,6 +962,7 @@ class LLaDA2Block(nn.Module):
             config,
             layer_id,
             quant_config,
+            cache_mode=cache_mode,
             reduce_results=False,
             prefix=add_prefix("attention", prefix),
             alt_stream=alt_stream,
@@ -985,6 +1035,7 @@ class LLaDA2Block(nn.Module):
         replace_position: Optional[torch.LongTensor] = None,
         use_cache: Optional[bool] = None,
         attention_mask: Optional[torch.Tensor]=None,
+        forward_batch=None,
     ) -> torch.Tensor:
         bsz, q_len, h = hidden_states.size()
         hidden_states, residual = self.layer_communicator.prepare_attn(
@@ -1002,6 +1053,7 @@ class LLaDA2Block(nn.Module):
             replace_position=replace_position,
             use_cache=use_cache,
             attention_mask=attention_mask,
+            forward_batch=forward_batch,
         )
         # hidden_states = hidden_states.flatten(0, 1)
         # residual = residual.flatten(0, 1)
@@ -1039,6 +1091,7 @@ class LLaDA2Model(nn.Module):
         self,
         config: PretrainedConfig,
         quant_config: Optional[QuantizationConfig] = None,
+        cache_mode: str = "naive",
         alt_stream: Optional[torch.cuda.Stream] = None,
         prefix: str = ".",
     ):
@@ -1075,6 +1128,7 @@ class LLaDA2Model(nn.Module):
                 layer_id=idx,
                 config=config,
                 quant_config=quant_config,
+                cache_mode=cache_mode,
                 prefix=prefix,
                 alt_stream=alt_stream,
             ),
@@ -1097,6 +1151,7 @@ class LLaDA2Model(nn.Module):
         replace_position: Optional[torch.LongTensor] = None,
         use_cache: Optional[bool] = None,
         attention_mask: Optional[torch.Tensor]=None,
+        forward_batch=None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
         if self.pp_group.is_first_rank:
             if input_embeds is None:
@@ -1121,8 +1176,9 @@ class LLaDA2Model(nn.Module):
                 replace_position=replace_position,
                 use_cache=use_cache,
                 attention_mask=attention_mask,
+                forward_batch=forward_batch,
             )
-            if use_cache:
+            if use_cache and present_key_values is not None:
                 all_present_key_values.extend(present_key_values)
         if not self.pp_group.is_last_rank:
             return PPProxyTensors(
@@ -1145,6 +1201,7 @@ class LLaDA2SGLangLM(nn.Module):
         self,
         config: PretrainedConfig,
         quant_config: Optional[QuantizationConfig] = None,
+        cache_mode: str = "naive",
         prefix: str = "",
         expert_map_path: str = "",
     ):
@@ -1157,6 +1214,7 @@ class LLaDA2SGLangLM(nn.Module):
         self.model = LLaDA2Model(
             config,
             quant_config,
+            cache_mode,
             alt_stream=alt_stream,
             prefix=add_prefix("model", ""),
         )
@@ -1211,6 +1269,7 @@ class LLaDA2SGLangLM(nn.Module):
         replace_position: Optional[torch.LongTensor] = None,
         use_cache: Optional[bool] = None,
         attention_mask: Optional[torch.Tensor]=None,
+        forward_batch=None,
     ) -> MoeCausalLMOutputWithPast:
         self.device = input_ids.device if input_ids is not None else inputs_embeds.device
         if position_ids is None:
@@ -1233,6 +1292,7 @@ class LLaDA2SGLangLM(nn.Module):
             replace_position=replace_position,
             use_cache=use_cache,
             attention_mask=attention_mask,
+            forward_batch=forward_batch,
         )
         hidden_states = hidden_states
         logits = self.lm_head(hidden_states)

@@ -13,8 +13,9 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.layers.moe import initialize_moe_config
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8Config
 from dinfer.model.modeling_llada2_moe_sglang import LLaDA2SGLangLM
-from dinfer.decoding.diffusion_runner import ModelRunner
+from dinfer.decoding.diffusion_runner import ModelRunner, ModelRunnerSGLangKV
 from dinfer import BlockIteratorFactory, KVCacheFactory, BlockDiffusionLLM
+from dinfer import BlockDiffusionLLMSGLangKV
 from dinfer import ThresholdParallelDecoder,CreditThresholdParallelDecoder, HierarchyDecoder, BlockWiseDiffusionLLM, IterSmoothDiffusionLLM, VicinityCacheDiffusionLLM, IterSmoothWithVicinityCacheDiffusionLLM
 
 os.environ['TOKENIZERS_PARALLELISM'] = 'false'
@@ -131,6 +132,8 @@ def main(world_size, rank, gpu_id, args):
     initialize_moe_config(server_args)
     if args.use_quant:
         model = LLaDA2SGLangLM(config=model_config, quant_config = model_config.quant_config, expert_map_path='.').eval()
+    elif args.cache == 'sglang':
+        model = LLaDA2SGLangLM(config=model_config, cache_mode = 'sglang',expert_map_path='.').eval()
     else:
         model = LLaDA2SGLangLM(config=model_config, expert_map_path='.').eval()
     torch.set_default_dtype(torch.bfloat16)
@@ -144,8 +147,22 @@ def main(world_size, rank, gpu_id, args):
     max_length = max(input_lengths)+args.gen_len
     aligned_lengths = np.unique([max(args.block_length, min(length//args.block_length*args.block_length, args.prefilling_limit)) for length in input_lengths])
     aligned_lengths = [int(length) for length in aligned_lengths]
-    supported_batch_sizes = [2**i for i in range(int(np.log2(args.mini_batch_size))+1)]
-    model = ModelRunner(model, device, server_args=server_args, max_length=max_length, prefill_lengths=aligned_lengths, enable_cuda_graph=True, supported_batch_sizes=supported_batch_sizes, use_cross_block=args.batch_size==1)
+    # Choose ModelRunner based on args.cache
+    if args.cache == 'sglang':
+        # Use SGLang KV-cache management (ModelRunnerSGLangKV)
+        model = ModelRunnerSGLangKV(
+            model,
+            device,
+            server_args=server_args,
+            max_length=max_length,
+            block_length=args.block_length,
+            supported_batch_sizes=[args.batch_size],
+            enable_compile=False,  # Disable torch.compile to support fused_set_kv_buffer
+        )
+    else:
+        # Use naive KV-cache management (ModelRunner)
+        supported_batch_sizes = [2**i for i in range(int(np.log2(args.mini_batch_size))+1)]
+        model = ModelRunner(model, device, server_args=server_args, max_length=max_length, prefill_lengths=aligned_lengths, enable_cuda_graph=True, supported_batch_sizes=supported_batch_sizes, use_cross_block=args.batch_size==1)
 
 
     if args.parallel_decoding == 'threshold':
@@ -157,12 +174,25 @@ def main(world_size, rank, gpu_id, args):
     else:
         decoder = HierarchyDecoder(temperature=0, threshold=args.threshold, low_threshold=args.low_threshold, mask_id=156895, eos_id=156892)
     use_sw = args.prefix_look > 0 or args.after_look > 0 or args.warmup_times > 0
-    if args.cache == 'prefix' or args.cache == 'dual':
+    if args.cache in ['sglang','prefix','dual']:
+        # Use SGLang's KV-cache management via KVCacheFactory with cache_type='sglang'
         cache_factory=KVCacheFactory(args.cache, is_bd_model=args.use_bd, backend='sglang', max_length=max_length)
     else:
         cache_factory=None
 
-    if not args.use_bd:
+    # Choose the appropriate DLLM implementation
+    if args.cache == 'sglang':
+        # Use SGLang-based implementation with SGLang KV-cache management
+        dllm = BlockDiffusionLLMSGLangKV(
+            model, 
+            decoder, 
+            BlockIteratorFactory(start_block_align=True, use_block_diffusion=True), 
+            cache_factory=cache_factory, 
+            early_stop=True, 
+            maximum_unroll=4, 
+            expected_tpf=4
+        )
+    elif not args.use_bd:
         if args.cont_weight>0:
             if use_sw:
                 dllm = IterSmoothWithVicinityCacheDiffusionLLM(model, decoder, BlockIteratorFactory(start_block_align=True), cache_factory=cache_factory, early_stop=True,

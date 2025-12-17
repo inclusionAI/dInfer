@@ -1,5 +1,5 @@
 from .parallel_strategy import ThresholdParallelDecoder,CreditThresholdParallelDecoder, HierarchyDecoder
 
-from .generate_uniform import BlockWiseDiffusionLLM, VicinityCacheDiffusionLLM, IterSmoothWithVicinityCacheDiffusionLLM, BlockWiseDiffusionLLMWithSP, IterSmoothDiffusionLLM, BlockDiffusionLLMAttnmask, BlockDiffusionLLM
+from .generate_uniform import BlockWiseDiffusionLLM, VicinityCacheDiffusionLLM, IterSmoothWithVicinityCacheDiffusionLLM, BlockWiseDiffusionLLMWithSP, IterSmoothDiffusionLLM, BlockDiffusionLLMAttnmask, BlockDiffusionLLM, BlockDiffusionIterationSGLangKV
 
 from .utils import BlockIteratorFactory, KVCacheFactory, TokenArray
