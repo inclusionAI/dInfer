@@ -1544,3 +1544,384 @@ class BlockDiffusionLLMSGLangKV(DiffusionLLM):
         if kv_cache is not None and hasattr(kv_cache, "release"):
             kv_cache.release()
         return x.get_generated_tokens()
+
+# ! Edit Block Diffusion Runner <START> ----------------------------
+class EditBlockDiffusionRunner(BlockRunner):
+    """ The class decodes all tokens in a block
+
+    Parameters
+    ----------
+    diff_iteration : BlockDiffusionIteration
+        Run forward computation on a block to decode tokens
+    early_stop : bool
+        Whether or not to have early stop
+    maximum_unroll : int
+        The max number of iterations to unroll
+    expected_tpf : int
+        The expected TPF for loop unrolling.
+    """
+    def __init__(self, diff_iteration, early_stop, maximum_unroll, expected_tpf, backend):
+        super().__init__(diff_iteration, early_stop, maximum_unroll, expected_tpf)
+        self.backend = backend
+        self.cache_update_count = 0
+        self.hidden_cache_update_count = 0
+        self.need_cross_block_update = False
+
+    def prefill(self, model, prefilling_x, kv_cache, pos_ids, attn_mask, prefilling_limit, block_length):
+        """ Prefill for KV Cache
+        Parameters
+        ----------
+        model : pytorch model
+            The diffusion LLM
+        prefilling_x : torch.Tensor
+            The input IDs of the tokens in the prefilling range.
+        kv_cache: KVCache
+            The KV-cache
+        pos_ids: torch.Tensor
+            The position IDs of the tokens in the prefilling range.
+        attn_mask: torch.Tensor
+            The attention mask of the tokens in the prefilling range.
+        prefilling_limit: int
+            The limit of the first prefilling step.
+        block_length: int
+            The block length, used for the following prefilling steps if needed.
+        """
+        if kv_cache is None:
+            return
+        else:
+            if prefilling_limit > prefilling_x.shape[1]:
+                output = model(prefilling_x.clone(memory_format=torch.contiguous_format), use_cache=True, attention_mask=attn_mask, position_ids=pos_ids.clone(memory_format=torch.contiguous_format))
+                if self.backend == 'vllm':
+                    kv_cache.update(output.past_key_values)
+                else:
+                    kv_cache.range_update(output.past_key_values, 0, prefilling_x.size(1), 0)
+            else:
+                # limit prefilling length to avoid OOM
+                # first prefill partial prompt
+                output = model(prefilling_x[:, :prefilling_limit].clone(memory_format=torch.contiguous_format), use_cache=True, attention_mask=attn_mask[:, :prefilling_limit, :prefilling_limit], 
+                               position_ids=pos_ids[:, :prefilling_limit].clone(memory_format=torch.contiguous_format))
+                if self.backend == 'vllm':
+                    kv_cache.update(output.past_key_values)
+                else:
+                    kv_cache.range_update(output.past_key_values, 0, prefilling_limit, 0)
+                # continue prefilling other parts, using block length to be able to replay already captured cuda graph
+                for block_start in range(prefilling_limit, prefilling_x.shape[1], block_length):
+                    block_end = block_start+block_length
+                    kv_cache.extend_cache(block_end)
+                    past_key_values, replace_position = kv_cache.get_key_values(block_start, block_end)
+                    output = model(prefilling_x[:, block_start:block_end].clone(memory_format=torch.contiguous_format), use_cache=True, past_key_values=past_key_values,
+                                position_ids=pos_ids[:, block_start:block_end].clone(memory_format=torch.contiguous_format))     
+                    if self.backend == 'vllm':
+                        kv_cache.update(output.past_key_values)
+                    else:
+                        kv_cache.range_update(output.past_key_values, 0, block_end, block_length)     
+
+            self.diff_iteration.num_forwards +=1
+            self.diff_iteration.iter_no +=1
+        self.need_cross_block_update = False
+
+    def decode(self, model, decoder, x, kv_cache, block, block_loc, block_id, pos_ids, attn_mask, block_length=32, cross_block_attn_mask=None):
+        """ Decode all tokens in a block.
+
+        Parameters
+        ----------
+        model : pytorch model
+            The diffusion LLM
+        decoder : ParallelDecoder
+            The decoder
+        x : TokenArray
+            The input tokens. The decoded tokens are also stored in this array.
+        kv_cache: KVCache
+            The KV-cache
+        block : torch.Tensor
+            The input IDs of the tokens in the current decoding block.
+        block_loc : BlockLoc
+            The start and the end of the location of the decoding block.
+        block_id : int
+            The block ID
+        pos_ids: torch.Tensor
+            The position IDs of all the tokens.
+        attn_mask: torch.Tensor
+            The attention mask of all the tokens. 
+        Returns
+        -------
+        torch.Tensor : a bool tensor that indicates whether the sequences have finished decoding.
+        """
+        orig_x = x
+        seq_idx = torch.arange(x.batch_size, device=block.device)
+        seq_idx, x = select_undecoded(seq_idx, orig_x, x, block, block_loc, decoder.mask_id, writeback=False)
+        block = x[:, block_loc.start:block_loc.end]
+        batch_size = x.batch_size
+
+        if kv_cache is not None:
+            kv_cache.extend_cache(block_loc.end)
+            past_key_values, replace_position = kv_cache.get_key_values(block_loc.start, block_loc.end)
+        else:
+            past_key_values, replace_position = None, None
+
+        input_block_mask_number = 0
+        output = None
+        while (block == decoder.mask_id).sum() > 0:
+            unroll_k = (block == decoder.mask_id).sum() # ! initialize unroll_k to be block size
+            for unroll_i in range(unroll_k):
+                input_block_mask_number = (block == decoder.mask_id).sum()
+                before_decode_block = block.clone()
+                output = self.diff_iteration.forward(model, decoder, x, kv_cache, block, block_loc, block_id, pos_ids, attn_mask, past_key_values, replace_position, self.backend)
+                is_identical = torch.equal(before_decode_block, block)
+                if is_identical and (block == decoder.mask_id).sum() == 0:
+                    break
+            if batch_size > 1:
+                seq_idx, x = select_undecoded(seq_idx, orig_x, x, block, block_loc, decoder.mask_id, writeback=True)
+                block = x[:, block_loc.start:block_loc.end]
+                # If all blocks have been decoded, we can jumpt out.
+                if len(seq_idx) == 0:
+                    break
+
+        if output==None:
+            # force update if output is None
+            output = self.diff_iteration.forward(model, decoder, x, kv_cache, block, block_loc, block_id, pos_ids, attn_mask, past_key_values, replace_position, self.backend)
+
+        if kv_cache is not None:
+            self.cache_update_count += 1
+            if input_block_mask_number > 0:
+                self.need_cross_block_update = True
+            else:
+                self.need_cross_block_update = False
+                self.hidden_cache_update_count += 1
+                if self.backend=='vllm':
+                    kv_cache.update(output.past_key_values)
+                else:
+                    kv_cache.range_update(output.past_key_values, 0, block_loc.end, block_loc.end - block_loc.start)
+
+
+        eos_idx = torch.any(orig_x[:, block_loc.start:block_loc.end] == decoder.eos_id, dim=1)
+        if self.early_stop:
+            orig_x[eos_idx, block_loc.end:] = decoder.eos_id
+
+        return eos_idx
+
+class EditBlockDiffusionLLM(DiffusionLLM):
+    """ Diffusion LLM inference
+
+    This diffusion LLM inference generates tokens block by block with the implementation of KV-Cache
+
+    Comparing to the BlockWiseDiffusionLLM, this one does not feed the subsequent blocks 
+    (which consist only of mask tokens) into the transformer when generating the earlier blocks, 
+    thereby reducing overhead.
+
+    Parameters
+    ----------
+    model : Torch.Module
+        The LLM model
+    decoder : ParallelDecoder
+        The decoder that decodes the tokens from the logits computed by the Transformer model
+    iterator_facotry : IteratorFactory
+        The factory class that generates the iterator on the input token array.
+    cache_factory : CacheFactory
+        The factory class that creates the KV-cache.
+    early_stop : bool, default=True
+        If True, generation of each sequence stops as soon as it has generated the EOS token.
+    maximum_unroll : int, default=1
+        Maximum number of forwards to unroll at a time, to reduce cuda graph overhead.
+    expected_tpf : int, default=15
+        Expected tokens per forward pass, used for controling unrolling).
+    backend : str, default='vllm'
+        Inference backend. Options include 'vllm', 'sglang'
+    mini_batch_size : int, default=4
+        Size of mini-batches used in dynamic batching.
+    prefilling_limit : int, default=128
+        Maximum length for prefilling the KV-cache, rest of the input prompt will be prefilled block by block.
+    use_naive_batching : bool, default=True
+        If True, uses naive batching; otherwise, uses dynamic batching.
+    """
+    def __init__(self, model, decoder, iterator_factory, cache_factory, early_stop=True, maximum_unroll=1, expected_tpf=15, backend='vllm', 
+                 mini_batch_size=4, prefilling_limit=128, use_naive_batching=True):
+        self.model = model
+        self.decoder = decoder
+        self.iterator_factory = iterator_factory
+        self.cache_factory = cache_factory
+        self.diff_iteration = BlockDiffusionIteration()
+        self.block_runner = EditBlockDiffusionRunner(self.diff_iteration, early_stop, maximum_unroll, expected_tpf, backend)
+        self.early_stop = early_stop
+        self.backend = backend
+        self.mini_batch_size = mini_batch_size
+        self.prefilling_limit = prefilling_limit
+        self.use_naive_batching = use_naive_batching
+        if self.use_naive_batching or self.backend!='sglang':
+            self.generate = self.naive_batching_generate
+        else:
+            self.generate = self.dynamic_batching_generate
+
+    @property
+    def num_forwards(self):
+        return self.diff_iteration.num_forwards
+
+    @property
+    def cache_updates(self):
+        return self.diff_iteration.cache_updates
+
+    @ torch.no_grad()
+    def naive_batching_generate(self, prompt, gen_length=128, block_length=128):
+        ''' Generate tokens with diffusion iterations block by block.
+        '''
+        # recalculate gen length and init iteratory
+        # TODO(dulun): the implementation align with original bd decoder implementation.
+        # We may need to refine to let users control the gen_length.
+        batch_size = prompt.shape[0]
+        prompt_length = prompt.shape[1]
+        num_blocks = (prompt_length + gen_length + block_length - 1) // block_length
+        total_length = num_blocks * block_length
+        new_gen_length = total_length-prompt_length
+        
+        mask_length = (max(self.cache_factory.max_length, prompt_length + gen_length)+block_length-1)//block_length*block_length
+        attn_mask_num_blocks = mask_length // block_length
+
+        # prepare block_mask and position IDs
+        block_mask = torch.tril(torch.ones(attn_mask_num_blocks, attn_mask_num_blocks, device=self.model.device, dtype=torch.bool))
+        bd_attn_mask = block_mask.repeat_interleave(block_length, dim=0)\
+                                        .repeat_interleave(block_length, dim=1).unsqueeze(0).repeat(batch_size, 1, 1)
+        pos_ids = torch.arange(total_length, device=self.model.device).unsqueeze(0).repeat(batch_size, 1)
+
+        x = TokenArray(prompt, new_gen_length, self.decoder.mask_id, self.decoder.eos_id, self.model.device)
+        it = self.iterator_factory.create(x, block_length)
+        prompt_length = it._get_first_block_start()
+        kv_cache = self.cache_factory.create()
+
+        # prefill for kv_cache
+        prefill_blocks = prompt_length // block_length
+        prefill_length = prefill_blocks * block_length
+        prefill_length = max(prefill_length, block_length)
+        self.block_runner.prefill(self.model, x[:, :prefill_length], kv_cache, pos_ids[:, :prefill_length], bd_attn_mask[:,:prefill_length,:prefill_length], self.prefilling_limit, block_length)
+        
+        # We need to reset iter_no at the beginning of generating a sequence.
+        self.diff_iteration.iter_no = 0
+        for block_id, (block_loc, block) in enumerate(it):
+            self.decoder.block_init(block, block_id)
+            if self.backend == 'vllm':
+                cross_block_attn_mask = bd_attn_mask[:,block_loc.start-block_length:block_loc.end, :block_loc.end]
+            else:
+                cross_block_attn_mask = torch.ones(batch_size, 2*block_length, kv_cache.past_key_values._data.shape[4], device=prompt.device, dtype=torch.bool)
+                cross_block_attn_mask[:, :block_length, -block_length:].fill_(False)
+            decode_compl = self.block_runner.decode(self.model, self.decoder, x, kv_cache, block, block_loc, block_id, pos_ids, bd_attn_mask, block_length, cross_block_attn_mask)
+            if torch.all(decode_compl) and self.early_stop:
+                break
+        logger.info(f'The number of diffusion iterations: {self.num_forwards}')
+        return x.get_generated_tokens()
+    @ torch.no_grad()
+    def dynamic_batching_generate(self, prompt, gen_length=128, block_length=128):
+        ''' Generate tokens with dynamic batching
+        '''
+        assert self.cache_factory is not None
+        device = self.model.device
+        mask_id = self.decoder.mask_id
+        batch_size = prompt.shape[0]
+        prompt_length = prompt.shape[1]
+        num_blocks = (prompt_length + gen_length + block_length - 1) // block_length
+        total_length = num_blocks * block_length
+        new_gen_length = total_length-prompt_length
+        
+        mask_length = (max(self.cache_factory.max_length, prompt_length + gen_length)+block_length-1)//block_length*block_length
+        attn_mask_num_blocks = mask_length // block_length
+        mini_batch_size = self.mini_batch_size
+
+        # Prepare block_mask and position IDs
+        block_mask = torch.tril(torch.ones(attn_mask_num_blocks, attn_mask_num_blocks, device=device, dtype=torch.bool))
+        bd_attn_mask = block_mask.repeat_interleave(block_length, dim=0)\
+                                        .repeat_interleave(block_length, dim=1).unsqueeze(0).repeat(mini_batch_size, 1, 1)
+        pos_ids = torch.arange(total_length, device=device).unsqueeze(0).repeat(batch_size, 1)
+
+        x = TokenArray(prompt, new_gen_length, mask_id, self.decoder.eos_id, device)
+
+        prefilling_limit = self.prefilling_limit
+        non_mask_number = (prompt != mask_id).sum(dim=-1)
+        decoding_start = ((non_mask_number) // block_length) * block_length
+        decoding_start = decoding_start.clip(0, prefilling_limit)
+
+        prefilling_lengths = decoding_start.clip(0, prefilling_limit)
+
+        # Initialize KV cache
+        num_layers = self.model.model.config.num_hidden_layers
+        num_kv_heads = self.model.model.config.num_key_value_heads
+        num_heads = self.model.model.config.num_attention_heads
+        head_dim = self.model.model.config.hidden_size // num_heads
+        self.past_key_values = torch.zeros((num_layers, 2, batch_size, max(1, num_kv_heads//torch.distributed.get_world_size()), 
+                                            self.model.max_length, head_dim), dtype=torch.bfloat16, device=device)
+
+        # === PREFILLING PHASE ===
+	      # Prefill the KV cache with the initial prompt tokens up to prefilling_limit
+        prefilling_flag = prefilling_lengths>0
+        while torch.any(prefilling_flag):
+            prefilling_seq_ids = select_prefilling_batch_sequences(x, prefilling_flag, mask_id, mini_batch_size)
+            prefilling_length = max(prefilling_lengths[prefilling_seq_ids])
+
+            prefilling_x = x.select_seqs(prefilling_seq_ids)
+            output = self.model(prefilling_x[:, :prefilling_length].clone(memory_format=torch.contiguous_format), use_cache=True, 
+                                attention_mask=bd_attn_mask[:len(prefilling_seq_ids), :prefilling_length, 
+                                                            :prefilling_length].clone(memory_format=torch.contiguous_format), 
+                                position_ids=pos_ids[prefilling_seq_ids,:prefilling_length].clone(memory_format=torch.contiguous_format))
+            inner_shape = output.past_key_values[0].shape
+            prefilling_kv = torch.stack(output.past_key_values, dim=0).reshape(num_layers, 2, *inner_shape)
+            for id, sample_prefilling_length in enumerate(prefilling_lengths[prefilling_seq_ids]):
+                self.past_key_values[:, :, prefilling_seq_ids[id], :, :sample_prefilling_length] = prefilling_kv[:, :, id, :, :sample_prefilling_length]
+                self.past_key_values[:, :, prefilling_seq_ids[id], :, sample_prefilling_length:] = 0
+            self.diff_iteration.num_forwards +=1
+            prefilling_flag[prefilling_seq_ids] = False
+            
+        # === DECODING PHASE ===
+        # This loop performs block-by-block block diffusion generation using dynamic batching over sequences that are still active.
+        # The outer loop iterates over varying cache lengths, progressively expanding the attention context.
+        # The inner loop handles dynamic batching for sequences that fit within the current cache capacity.
+        # In each inner iteration:
+        #   we first select sequences and build batch for forward pass.
+        #   Then logits are used to update sequences, and sequences with finished blocks update the KV cache.
+        #   Completed sequences (generated EOS) are marked to exit early if enabled.
+        decoding_flag = (decoding_start+block_length)<=total_length
+        
+        while torch.any(decoding_flag):
+            # Dynamically adjust cache size based on the earliest decoding position
+            current_cache_length = max(128, align_exp2(min(decoding_start[decoding_flag])+block_length))
+            current_cache_flag = decoding_flag & ((decoding_start+block_length)<=current_cache_length)
+            while torch.any(current_cache_flag):
+                # Select sequences that can be processed in this mini-batch and build batch
+                decoding_seq_ids = select_decoding_batch_sequences(x, current_cache_flag, mask_id, mini_batch_size)
+                decoding_x = x.select_seqs(decoding_seq_ids)
+                decoding_block = gather_blocks(decoding_x.data, decoding_start[decoding_seq_ids], block_length)
+                decoding_past_key_values = self.past_key_values[:, :, decoding_seq_ids, :, :current_cache_length]
+                decoding_pos_ids = torch.arange(block_length, device=device, dtype=torch.long).repeat(decoding_seq_ids.shape[0], 1)
+                decoding_pos_ids = decoding_pos_ids + decoding_start[decoding_seq_ids].unsqueeze(1)
+                
+                # Forward pass
+                output = self.model(decoding_block, use_cache=True, position_ids=decoding_pos_ids, 
+                                 past_key_values=decoding_past_key_values)
+                # Decode logits and update token array
+                logits = output.logits[:len(decoding_seq_ids)]
+                self.decoder.batch_decode(logits, decoding_start[decoding_seq_ids], decoding_x, block_length)
+                block_finished = (decoding_block.data==mask_id).sum(dim=1)==0
+                # Update KV cache
+                inner_shape = output.past_key_values[0].shape
+                decoding_kv = torch.stack(output.past_key_values, dim=0).reshape(num_layers, 2, *inner_shape)[:, :, :block_finished.shape[0]]
+                block_idx_matrix = decoding_start[decoding_seq_ids[block_finished]].unsqueeze(1) + torch.arange(block_length, device=device)
+                self.past_key_values[:, :, decoding_seq_ids[block_finished].unsqueeze(1), :, block_idx_matrix.long()] = \
+                    decoding_kv.permute(2, 4, 0, 1, 3, 5)[block_finished, current_cache_length-block_length:current_cache_length]
+                # Update decoding start positions
+                decoding_start[decoding_seq_ids] += block_finished.long()*block_length
+                x[decoding_seq_ids] = decoding_x.data
+
+                # Check for EOS and early stop if enabled
+                eos_mask = (torch.any(x[decoding_seq_ids] == self.decoder.eos_id, dim=1) & block_finished)
+                eos_indices = eos_mask.nonzero(as_tuple=True)[0]
+                if self.early_stop and eos_indices.numel() > 0:
+                    stop_seq_ids = decoding_seq_ids[eos_indices]
+                    decoding_start[stop_seq_ids] = total_length 
+                    
+                    decoding_flag[stop_seq_ids] = False
+
+                # Update control flags
+                self.diff_iteration.num_forwards +=1
+                decoding_flag = decoding_flag & ((decoding_start+block_length)<=total_length)
+                current_cache_flag = decoding_flag & ((decoding_start+block_length)<=current_cache_length)
+                
+        logger.info(f'The number of diffusion iterations: {self.num_forwards}')
+        return x.get_generated_tokens()
+
+# ! Editing Block Diffusion Runner <START> ----------------------------

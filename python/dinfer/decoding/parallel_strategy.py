@@ -488,7 +488,8 @@ def get_transfer_index_edit(
         mask_index = mask_index & (x_tokenid != mask_id)
     x_unmask_tokenid = torch.where(mask_index, x_tokenid, x)
     x_unmask_confidence = torch.where(mask_index, x_token_p, -np.inf)
-    token_index = token_index & (x_tokenid != mask_id) & (x_tokenid != x) # token index should ensure that the decoded is not mask and is not the same as the previous one
+    # token_index = token_index & (x_tokenid != mask_id) & (x_tokenid != x) # token index should ensure that the decoded is not mask and is not the same as the previous one
+    token_index = token_index & (x_tokenid != x)
     x_edit_tokenid = torch.where(token_index, x_tokenid, x)
     x_edit_confidence = torch.where(token_index, x_token_p, -np.inf)
 
@@ -581,7 +582,10 @@ class EditingParallelDecoder(ParallelDecoder):
         x_flat = x.data.view(-1)
         flat_idx = offset + torch.arange(B, device=device).unsqueeze(1) * T
         x_flat[flat_idx] = x_updated
+
 # ! Remask Parallel Decoder <END>: TZ -------------------------------------
+
+
 
 class CreditThresholdParallelDecoder(ThresholdParallelDecoder):
     """ This decoder deocdes tokens in parallel based on a threshold + credit.
