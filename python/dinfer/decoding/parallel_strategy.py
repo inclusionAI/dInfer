@@ -476,11 +476,11 @@ def get_transfer_index_edit(
 ):
     # ---- calculate tokenid and probability of current logits ----
     logits_with_noise = add_gumbel_noise(logits, temperature=temperature)
+    x_tokenid = torch.argmax(logits_with_noise, dim=-1)  # b, l
     if use_float64:
         p = F.softmax(logits.to(torch.float64), dim=-1) # calculate probability
     else:
         p = F.softmax(logits.to(torch.float32), dim=-1) # calculate probability
-    x_tokenid = torch.argmax(logits_with_noise, dim=-1)  # b, l
     x_token_p = torch.squeeze(torch.gather(p, dim=-1, index=torch.unsqueeze(x_tokenid, -1)), -1)  # b, l
 
     # ---- calculate valid unmask and editing tokens (tokenids and confidence) ----
@@ -503,17 +503,11 @@ def get_transfer_index_edit(
     transfer_edit_index = x_edit_confidence >= actual_edit_threshold
 
     # ---- return new tokenid and transfer idx ----
-    x_unmask_edit_tokenid = torch.where(transfer_edit_index, x_edit_tokenid, x_unmask_tokenid) # edit after unmask on the unmask result
-    transfer_unmask_edit_index = transfer_unmask_index | transfer_edit_index # remember
+    x_unmask = torch.where(transfer_unmask_index, x_unmask_tokenid, x) # first unmask the tokens above threshold
+    x_unmask_edit = torch.where(transfer_edit_index, x_edit_tokenid, x_unmask) # edit after unmask on the unmask result
+    transfer_unmask_edit_index = transfer_unmask_index | transfer_edit_index # the transfer index include unmask index and edit index
     
-    print(
-        f"transfer_unmask_index: {transfer_unmask_index}\n",
-        f"transfer_edit_index: {transfer_edit_index}\n",
-        f"transfer_unmask_edit_index: {transfer_unmask_edit_index}\n"
-    )
-
-    return x_unmask_edit_tokenid, transfer_unmask_edit_index
-
+    return x_unmask_edit, transfer_unmask_edit_index
 
 class EditingParallelDecoder(ParallelDecoder):
     """Parallel decoding driven by a confidence threshold."""
@@ -542,14 +536,6 @@ class EditingParallelDecoder(ParallelDecoder):
         token_index = (x[:, block_start:block_end] != self.mask_id)
         assert mask_index.shape[1] == logits.shape[1]
 
-        """
-        Logic Structure:
-        1. x is the remask result from the last iteration
-        2. mask_index is the remask items
-        3. transfer_index is not only determined by the iter_threshold, but also by the edit_threshold
-        4. changing get_transfer_index_threshold into get_transfer_index_remask
-        """
-
         curr_x = x[:, block_start:block_end] # * [B, L]
         x0, transfer_index = get_transfer_index_edit(
             logits,
@@ -562,7 +548,6 @@ class EditingParallelDecoder(ParallelDecoder):
             edit_threshold=self.edit_threshold,
             use_float64=self.use_float64,
         )
-        transfer_index = torch.logical_and(transfer_index, mask_index)
         assert transfer_index.dtype == torch.bool
         x[:, block_start:block_end] = torch.where(transfer_index, x0, curr_x)
         broadcast_if_needed(x.data)
@@ -590,8 +575,6 @@ class EditingParallelDecoder(ParallelDecoder):
             threshold=iter_threshold,
             use_float64=self.use_float64,
         )
-
-        transfer_index = transfer_index & mask_index
 
         x_updated = torch.where(transfer_index, x0, x_block)
 
