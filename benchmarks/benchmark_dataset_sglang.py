@@ -16,7 +16,7 @@ from dinfer.model.modeling_llada2_moe_sglang import LLaDA2SGLangLM
 from dinfer.decoding.diffusion_runner import ModelRunner, ModelRunnerSGLangKV
 from dinfer import BlockIteratorFactory, KVCacheFactory, BlockDiffusionLLM
 from dinfer import BlockDiffusionLLMSGLangKV
-from dinfer import ThresholdParallelDecoder,CreditThresholdParallelDecoder, HierarchyDecoder, BlockWiseDiffusionLLM, IterSmoothDiffusionLLM, VicinityCacheDiffusionLLM, IterSmoothWithVicinityCacheDiffusionLLM
+from dinfer import ThresholdParallelDecoder,CreditThresholdParallelDecoder,HierarchyDecoder,EditingParallelDecoder, BlockWiseDiffusionLLM, IterSmoothDiffusionLLM, VicinityCacheDiffusionLLM, IterSmoothWithVicinityCacheDiffusionLLM
 
 os.environ['TOKENIZERS_PARALLELISM'] = 'false'
 # os.environ['CUDA_LAUNCH_BLOCKING'] = '1'
@@ -170,7 +170,8 @@ def main(world_size, rank, gpu_id, args):
             decoder = CreditThresholdParallelDecoder(temperature=0, threshold=args.threshold, mask_id=156895, eos_id=156892)
         else:
             decoder = ThresholdParallelDecoder(temperature=0, threshold=args.threshold, mask_id=156895, eos_id=156892)
-
+    elif args.parallel_decoding == 'editing':
+        decoder = EditingParallelDecoder(temperature=0, threshold=args.threshold, mask_id=156895, eos_id=156892)
     else:
         decoder = HierarchyDecoder(temperature=0, threshold=args.threshold, low_threshold=args.low_threshold, mask_id=156895, eos_id=156892)
     use_sw = args.prefix_look > 0 or args.after_look > 0 or args.warmup_times > 0
