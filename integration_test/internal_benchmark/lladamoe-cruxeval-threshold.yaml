@@ -1,0 +1,28 @@
+
+# internal_benchmark_humaneval_threshold.yaml
+pipeline: internal_benchmarking
+# dest root is /mnt/infra/dulun.dl/integration_test, and runner will concat week_id + yaml name
+dest_root: /mnt/infra/dulun.dl/integration_test
+
+benchmark:
+  script: benchmarks/benchmark_dataset_sorted.py
+  args:
+    model_name: /mnt/infra/dulun.dl/models/LLaDA-MoE/fusemoe/step45567_converted_hf_fusemoe
+    model_type: llada_moe
+    dataset: /mnt/infra/dulun.dl/llada_moe_prompts/CruxEval-O.json
+    gpu: '0,1,2,3'
+    block_length: 32
+    parallel_decoding: threshold
+    threshold: 0.95
+    gen_len: 4096
+    cache: dual
+    prefix_look: 16
+    after_look: 16
+    warmup_times: 4
+    cont_weight: 0.3
+  
+  flags:
+    - use_tp
+
+eval:
+  benchmark_name: CruxEval-O

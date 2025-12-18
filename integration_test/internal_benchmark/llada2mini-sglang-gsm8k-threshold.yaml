@@ -1,0 +1,26 @@
+
+# internal_benchmark_humaneval_threshold.yaml
+pipeline: internal_benchmarking
+# dest root is /mnt/infra/dulun.dl/integration_test, and runner will concat week_id + yaml name
+dest_root: /mnt/infra/dulun.dl/integration_test
+
+benchmark:
+  script: benchmarks/benchmark_dataset_sglang.py
+  args:
+    model_name: /mnt/infra/dulun.dl/models/LLaDA2.0-MoE-preview/LLaDA2.0-Mini-fusemoe/checkpoint-14845_fusemoe
+    dataset: /mnt/infra/dulun.dl/bd_prompt/gsm8k.json
+    gpu: '0,1,2,3'
+    ep_size: 1
+    block_length: 32
+    parallel_decoding: threshold
+    threshold: 0.95
+    gen_len: 4096
+    cache: prefix
+  
+  flags:
+    - use_bd
+    - use_tp
+
+eval:
+  benchmark_name: gsm8k
+
