@@ -468,86 +468,68 @@ def get_transfer_index_edit(
     token_index,
     x,
     mask_id,
-    decode_threshold,
+    unmask_threshold,
     edit_threshold,
     rm_mask=True,
     use_float64=False,
     **kwargs,
 ):
+    # ---- calculate tokenid and probability of current logits ----
     logits_with_noise = add_gumbel_noise(logits, temperature=temperature)
-    x_new_tokenid = torch.argmax(logits_with_noise, dim=-1)  # b, l
-
-    edit = True
-    if edit:
-        x_edit_tokenid = torch.argmax(logits_with_noise, dim=-1) # all tokenid for editing
-
     if use_float64:
-        p = F.softmax(logits.to(torch.float64), dim=-1)
+        p = F.softmax(logits.to(torch.float64), dim=-1) # calculate probability
     else:
-        p = F.softmax(logits.to(torch.float32), dim=-1)
-    x_new_token_p = torch.squeeze(torch.gather(p, dim=-1, index=torch.unsqueeze(x_new_tokenid, -1)), -1)  # b, l
+        p = F.softmax(logits.to(torch.float32), dim=-1) # calculate probability
+    x_tokenid = torch.argmax(logits_with_noise, dim=-1)  # b, l
+    x_token_p = torch.squeeze(torch.gather(p, dim=-1, index=torch.unsqueeze(x_tokenid, -1)), -1)  # b, l
 
-    if edit:
-        x_edit_token_p = torch.squeeze(torch.gather(p, dim=-1, index=torch.unsqueeze(x_edit_tokenid, -1)), -1)  # all tokenp for editing
-
-    # print(f"mask_index: {mask_index}\n",
-    #     f"token_index: {token_index}\n",
-    #     f"x_new_tokenid: {x_new_tokenid}\n",
-    #     "="*30
-    # )
-
-    # gurantee the denoised token will not be the mask_id
+    # ---- calculate valid unmask and editing tokens (tokenids and confidence) ----
     if rm_mask:
-        mask_index = mask_index & (x_new_tokenid != mask_id)
-    x_new_tokenid = torch.where(mask_index, x_new_tokenid, x)
-    x_new_confidence = torch.where(mask_index, x_new_token_p, -np.inf)
-    if edit:
-        token_index = token_index & (x_edit_tokenid != mask_id) # ! prevent from remasking decoded tokens
-        x_edit_token = torch.where(token_index, x_edit_tokenid, x) # edit only not <MASK> and already decoded token
-        x_edit_confidence = torch.where(token_index, x_edit_token_p, -np.inf) # prevent other probability disturb the decode process
+        mask_index = mask_index & (x_tokenid != mask_id)
+    x_unmask_tokenid = torch.where(mask_index, x_tokenid, x)
+    x_unmask_confidence = torch.where(mask_index, x_token_p, -np.inf)
+    token_index = token_index & (x_tokenid != mask_id) & (x_tokenid != x) # token index should ensure that the decoded is not mask and is not the same as the previous one
+    x_edit_tokenid = torch.where(token_index, x_tokenid, x)
+    x_edit_confidence = torch.where(token_index, x_token_p, -np.inf)
 
-    actual_new_threshold = (
-        torch.max(x_new_confidence, dim=1)[0] - 1e-5
-    ).clamp(-1000, decode_threshold).unsqueeze(-1)
+    # ---- threshold for unmask and editing ----
+    actual_unmask_threshold = (
+        torch.max(x_unmask_confidence, dim=1)[0] - 1e-5
+    ).clamp(-1000, unmask_threshold).unsqueeze(-1) # prevent unmask number to be zero
+    actual_edit_threshold = edit_threshold # editing is flexible, don't have to edit every loop
 
-    if edit:
-        actual_edit_threshod = edit_threshold
+    # ---- calculate the index of unmask and editing ----
+    transfer_unmask_index = x_unmask_confidence >= actual_unmask_threshold
+    transfer_edit_index = x_edit_confidence >= actual_edit_threshold
 
-    transfer_new_index = x_new_confidence >= actual_new_threshold
+    # ---- return new tokenid and transfer idx ----
+    x_unmask_edit_tokenid = torch.where(transfer_edit_index, x_edit_tokenid, x_unmask_tokenid) # edit after unmask on the unmask result
+    transfer_unmask_edit_index = transfer_unmask_index | transfer_edit_index # remember
+    
+    print(
+        f"transfer_unmask_index: {transfer_unmask_index}\n",
+        f"transfer_edit_index: {transfer_edit_index}\n",
+        f"transfer_unmask_edit_index: {transfer_unmask_edit_index}\n"
+    )
 
-    if edit:
-        transfer_edit_index = x_edit_confidence >= actual_edit_threshod
+    return x_unmask_edit_tokenid, transfer_unmask_edit_index
 
-        transfer_index = transfer_new_index | transfer_edit_index
-
-        # print(f"mask idx: {mask_index}\n",
-        #     f"transfer_new_idx: {transfer_new_index}\n",
-        #     f"transfer_edit_idx{transfer_edit_index}\n",
-        #     f"transfer_idx: {transfer_index}\n",
-        #     "=" * 30,
-        # )
-
-        x_final_tokenid = torch.where(transfer_edit_index, x_edit_token, x_new_tokenid)
-
-        return x_final_tokenid, transfer_index
-
-    return x_new_tokenid, transfer_new_index
 
 class EditingParallelDecoder(ParallelDecoder):
     """Parallel decoding driven by a confidence threshold."""
     def __init__(
             self,
             temperature,
-            threshold,
+            unmask_threshold,
+            editing_threshold,
             remasking='low_confidence',
             mask_id=126336,
             eos_id=126081,
             use_float64=False,
     ):
         super().__init__(temperature, remasking, mask_id)
-        self.threshold = threshold
-        self.decode_threshold = 0.95
-        self.edit_threshold = 0.5
+        self.unmask_threshold = unmask_threshold
+        self.edit_threshold = editing_threshold
         self.eos_id = eos_id
         self.use_float64 = use_float64
 
@@ -555,7 +537,7 @@ class EditingParallelDecoder(ParallelDecoder):
         """ Decode the logits in the same block of multiple samples.
         """
         if iter_threshold is None:
-            iter_threshold = self.threshold
+            iter_threshold = self.unmask_threshold
         mask_index = (x[:, block_start:block_end] == self.mask_id)
         token_index = (x[:, block_start:block_end] != self.mask_id)
         assert mask_index.shape[1] == logits.shape[1]
@@ -576,7 +558,7 @@ class EditingParallelDecoder(ParallelDecoder):
             token_index,
             curr_x,
             self.mask_id,
-            decode_threshold=self.decode_threshold,
+            unmask_threshold=self.unmask_threshold,
             edit_threshold=self.edit_threshold,
             use_float64=self.use_float64,
         )
@@ -589,7 +571,7 @@ class EditingParallelDecoder(ParallelDecoder):
         """ Decode the logits in the different blocks of multiple samples, indicated by 1-d block_start tensor.
         """
         if iter_threshold is None:
-            iter_threshold = self.threshold
+            iter_threshold = self.unmask_threshold
         B, T = x.data.shape
         device = x.data.device
 

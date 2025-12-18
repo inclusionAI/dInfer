@@ -171,7 +171,7 @@ def main(world_size, rank, gpu_id, args):
         else:
             decoder = ThresholdParallelDecoder(temperature=0, threshold=args.threshold, mask_id=156895, eos_id=156892)
     elif args.parallel_decoding == 'editing':
-        decoder = EditingParallelDecoder(temperature=0, threshold=args.threshold, mask_id=156895, eos_id=156892)
+        decoder = EditingParallelDecoder(temperature=0, unmask_threshold=args.threshold, editing_threshold=args.edit_threshold, mask_id=156895, eos_id=156892)
     else:
         decoder = HierarchyDecoder(temperature=0, threshold=args.threshold, low_threshold=args.low_threshold, mask_id=156895, eos_id=156892)
     use_sw = args.prefix_look > 0 or args.after_look > 0 or args.warmup_times > 0
@@ -337,6 +337,7 @@ if __name__ == '__main__':
     parser.add_argument('--after_look', type=int, default=0)
     parser.add_argument('--block_length', type=int, default=64)
     parser.add_argument('--threshold', type=float, default=0.9)
+    parser.add_argument('--edit_threshold', type=float, default=0.5)
     parser.add_argument('--warmup_times', type=int, default=0)
     parser.add_argument('--low_threshold', type=float, default=0.3)
     parser.add_argument('--cont_weight', type=float, default=0)
