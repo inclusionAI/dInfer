@@ -27,8 +27,15 @@ import time
 import json
 import sys
 from transformers.configuration_utils import PretrainedConfig
+from enum import Enum
+
 
 logger = logging.getLogger(__name__)
+logger.level = logging.INFO
+
+class CodeStatus(Enum):
+    SUCCESS = 1
+    ERROR = -1
 
 def is_port_available(port: int) -> bool:
         """
@@ -273,18 +280,32 @@ def generate(dllm, device, req_q, res_q):
         out = dllm.generate(input_ids, gen_length=gen_len, block_length=block_len)
         num_forwards = dllm.num_forwards
         if res_q is not None:
-            res_q.put((out, num_forwards))
-def sglang_llada2_server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port, error_q=None):
+            # [status_code,(output, forward)] status_code=1 means succes 
+            res_q.put([CodeStatus.SUCCESS,(out, num_forwards)])
+
+def sglang_llada2_server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port):
     try:
         _sglang_llada2_server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port)
     except Exception as e:
         error_msg = traceback.format_exc()
         logger.error(f"[SERVER PROCESS {rank} ERROR]: {error_msg}")
-        if error_q is not None:
-            try:
-                error_q.put((e, error_msg))
-            except:
-                logger.error(f"[ERROR_Q exception in {rank}].")
+
+        tb = "".join(traceback.TracebackException.from_exception(e).format())
+        payload = {
+            "kind": "error",
+            "rank": rank,
+            "pid": os.getpid(),
+            "exc_module": type(e).__module__,
+            "exc_type": type(e).__name__,
+            "exc_msg": str(e),
+            "trace": tb,
+        }
+        try:
+            logger.info(f"constructed payload:{payload}")
+             # [status_code,(error_msg)] status_code=-1 means fail
+            res_q.put([CodeStatus.ERROR, (payload)])
+        except:
+            logger.error(f"[rank {rank}] failed to send error payload\n{tb}\n")
 
 def _sglang_llada2_server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port):
     torch.cuda.set_device(gpu_id)
@@ -337,17 +358,27 @@ def _sglang_llada2_server_process(model_path, sample_params, world_size, rank, g
     dllm = init_generator(model, sample_params, backend='sglang', max_length=max_length)
     generate(dllm, model.device, req_q=q, res_q=res_q)
 
-def moe_server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port, error_q=None):
+def moe_server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port):
     try:
         _moe_server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port)
     except Exception as e:
         error_msg = traceback.format_exc()
         logger.error(f"[SERVER PROCESS {rank} ERROR]: {error_msg}")
-        if error_q is not None:
-            try:
-                error_q.put((e, error_msg))
-            except:
-                logger.error(f"[ERROR_Q exception in {rank}].")
+        tb = "".join(traceback.TracebackException.from_exception(e).format())
+        payload = {
+            "kind": "error",
+            "rank": rank,
+            "pid": os.getpid(),
+            "exc_module": type(e).__module__,
+            "exc_type": type(e).__name__,
+            "exc_msg": str(e),
+            "trace": tb,
+        }
+        try:
+            logger.info(f"constructed payload:{payload}")
+            res_q.put([CodeStatus.ERROR, (payload)]) 
+        except:
+            logger.error(f"[rank {rank}] failed to send error payload\n{tb}\n")
 
 def _moe_server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port):
     torch.cuda.set_device(gpu_id)
@@ -376,18 +407,27 @@ def _moe_server_process(model_path, sample_params, world_size, rank, gpu_id, q, 
     # TODO(zhengda) we should destroy the distributed environment. However, the function hangs if TP/EP is turned on.
     #vllm_dist.destroy_distributed_environment()
 
-def server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port, error_q=None):
+def server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port):
     try:
         _server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port)
     except Exception as e:
         error_msg = traceback.format_exc()
         logger.error(f"[SERVER PROCESS {rank} ERROR]: {error_msg}")
-        if error_q is not None:
-            try:
-                error_q.put((e, error_msg))
-            except:
-                logger.error(f"[ERROR_Q exception in {rank}].")
-
+        tb = "".join(traceback.TracebackException.from_exception(e).format())
+        payload = {
+            "kind": "error",
+            "rank": rank,
+            "pid": os.getpid(),
+            "exc_module": type(e).__module__,
+            "exc_type": type(e).__name__,
+            "exc_msg": str(e),
+            "trace": tb,
+        }
+        try:
+            logger.info(f"constructed payload:{payload}")
+            res_q.put([CodeStatus.ERROR, (payload)]) 
+        except:
+            logger.error(f"[rank {rank}] failed to send error payload\n{tb}\n")
 def _server_process(model_path, sample_params, world_size, rank, gpu_id, q, res_q, master_port):
     device = torch.device(gpu_id)
 
@@ -414,36 +454,29 @@ class ServerGroup:
         self.procs = []
         self.req_qs = []
         self.res_q = None
-        self.error_qs = [] 
+        self.group_size = 0
 
     def add_request(self, req):
-        assert len(self.req_qs) != 0 and len(self.req_qs) == len(self.procs)
+        assert len(self.req_qs) != 0 and len(self.req_qs) == len(self.procs) and self.is_running(), f"Error to add request in group : {len(self.req_qs) != 0}  {len(self.req_qs) == len(self.procs)} and {self.is_running()}"
         for q in self.req_qs:
             q.put(req)
+        logger.info("Add request to server group")
 
     def get_response(self, timeout=None):
-        for i, eq in enumerate(self.error_qs):
-            if not eq.empty():
-                (e, error_msg) = eq.get_nowait()
-                print(f"Worker {i} failed: {error_msg}")
-                raise e
+        assert self.is_running(), "Server must be running to fetch responses for current group. "
+
         try:
             return self.res_q.get(timeout=timeout)
         except Empty:
-            print(f"[FATAL ERROR] Response timeout - possible hang or crash.")
+            logger.error(f"[FATAL ERROR] Response timeout - possible hang or crash.")
             raise RuntimeError("Inference timed out or worker crashed.")
-
-    # def _handle_error(self, msg):
-    #     logger.error(f"[FATAL ERROR] {msg}")
-    #     self.stop_running()
-    #     raise RuntimeError(msg)
 
     def start_server(self, model_path, model_type, sample_params, server_port, gpus, backend):
         ctx = mp.get_context('spawn')
         assert len(self.procs) == 0, 'The server is already running.'
         procs = []
         req_qs = []
-        error_qs = [] 
+        self.group_size = len(gpus)
         for i, gpu in enumerate(gpus):
             if i == 0:
                 res_q = ctx.Queue()
@@ -452,24 +485,29 @@ class ServerGroup:
                 res_q = None
             q = ctx.Queue()
             req_qs.append(q)
-            error_q = ctx.Queue()  
-            error_qs.append(error_q)
             if backend=='sglang':
-                assert model_type.startswith('llada2')
-                p = ctx.Process(target=sglang_llada2_server_process, args=(model_path, sample_params, len(gpus), i, gpu, q, res_q, server_port, error_q))
+                assert model_type.startswith('llada2'), f"sglang backend requires model_type starting with 'llada2', got '{model_type}'"
+                p = ctx.Process(target=sglang_llada2_server_process, args=(model_path, sample_params, len(gpus), i, gpu, q, res_q, server_port))
             elif model_type=='llada-moe':
-                p = ctx.Process(target=moe_server_process, args=(model_path, sample_params, len(gpus), i, gpu, q, res_q, server_port, error_q))
+                p = ctx.Process(target=moe_server_process, args=(model_path, sample_params, len(gpus), i, gpu, q, res_q, server_port))
             else:
-                p = ctx.Process(target=server_process, args=(model_path, sample_params, len(gpus), i, gpu, q, res_q, server_port, error_q))
+                p = ctx.Process(target=server_process, args=(model_path, sample_params, len(gpus), i, gpu, q, res_q, server_port))
             p.daemon = True
             procs.append(p)
             p.start()
         self.procs = procs
         self.req_qs = req_qs
-        self.error_qs = error_qs  
+        assert self.is_running(), "Server must be running to start server group."
 
     def is_running(self):
-        return len(self.procs) != 0
+        if len(self.procs) != 0:
+            if all(p.is_alive() for p in self.procs) and len(self.procs) == self.group_size:
+                return True # all sub-process alive
+            else:
+                return False # some process is not inited or have been killed.
+        else:
+            return False # None procs
+
 
     def stop_running(self):
         for p in self.procs:
@@ -477,8 +515,8 @@ class ServerGroup:
             p.join()
         self.procs = []
         self.req_qs = []
-        self.error_qs = [] 
         self.res_q = None
+        logger.info("Stopped current server group.") 
 
 class ServerHandle:
     def __init__(self):
@@ -488,7 +526,7 @@ class ServerHandle:
     def add_requests(self, reqs):
         prompts, gen_length, block_length = reqs
         self.need_response = 0
-        # assert len(self.groups) == prompts.shape[0], 'We cannot only use DP to support batch size > 1.'
+        assert self.is_running(), "Server must be running to add requests for all group. "
         if len(self.groups) == prompts.shape[0]:
             for i, prompt in enumerate(prompts):
                 self.groups[i].add_request((prompt.unsqueeze(0), gen_length, block_length))
@@ -501,10 +539,37 @@ class ServerHandle:
 
 
     def get_responses(self, timeout=None):
+        assert self.is_running(), "Server must be running to fetch responses from all groups. "
+
         res = []
         for i in range(self.need_response):
             group = self.groups[i]
-            res.append(group.get_response(timeout=timeout))
+
+            g_res = group.get_response(timeout=timeout)
+            status_code = g_res[0]
+
+            if status_code == CodeStatus.SUCCESS:
+                res.append(g_res[1])
+            elif status_code == CodeStatus.ERROR:
+                payload=g_res[1]
+                rank = payload.get("rank")
+                mod = payload.get("exc_module")
+                typ = payload.get("exc_type")
+                msg = payload.get("exc_msg")
+                trace = payload.get("trace")
+
+                self.stop_running()
+                logger.error(
+                    "Stopping server due to error from worker process. "
+                    f"rank={rank}, is_running after stop: {self.is_running()}"
+                )
+                raise RuntimeError(
+                    f"[rank {rank}] remote {mod}.{typ}: {msg}\n"
+                    f"--- Remote traceback ---\n{trace}"
+                )
+            else:
+                raise ValueError(f"Unknown status code: {status_code}")
+
         return res
 
     def start_server(self, model_path, model_type, sample_params, server_port, num_gpus, dp_size, tpep_size, backend):
@@ -519,12 +584,19 @@ class ServerHandle:
             
 
     def is_running(self):
-        return len(self.groups) != 0
+        if len(self.groups) != 0:
+            for g in self.groups:
+                if not g.is_running():
+                    return False
+            return True
+        else:
+            return False
 
     def stop_running(self):
         for group in self.groups:
             group.stop_running()
         self.groups = []
+        logger.info("Stopped all server groups.") 
 
 handle = ServerHandle()
 
