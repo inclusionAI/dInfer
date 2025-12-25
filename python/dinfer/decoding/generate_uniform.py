@@ -1546,6 +1546,50 @@ class BlockDiffusionLLMSGLangKV(DiffusionLLM):
         return x.get_generated_tokens()
 
 # ! Edit Block Diffusion Runner <START> ----------------------------
+
+class EditBlockDiffusionIteration:
+    """ An implementation of block diffusion iteration to decode.
+    """
+    def __init__(self):
+        self.num_forwards = 0
+        self.cache_updates = 0
+        self.iter_no = 0
+
+    def forward(self, model, decoder, x, kv_cache, block, block_loc, block_id, pos_ids, attn_mask, past_key_values, replace_position, backend, prompt_len=0, no_decode=False, is_cross_block=False, block_length=32):
+        if kv_cache is None:
+            output = model(x.data[:, :block_loc.end], 
+                attention_mask=attn_mask[:,:block_loc.end,:block_loc.end],
+                position_ids=pos_ids[:, :block_loc.end])
+            logits = output.logits[:, block_loc.start:block_loc.end]
+        else:
+            if is_cross_block:
+                output = model(block.clone(memory_format=torch.contiguous_format),
+                    position_ids=pos_ids[:,block_loc.start:block_loc.end].clone(memory_format=torch.contiguous_format),
+                    use_cache=True,
+                    past_key_values=past_key_values,
+                    attention_mask=attn_mask,
+                    replace_position=(0,0) if backend=='sglang' else replace_position)
+            else:
+                output = model(block.clone(memory_format=torch.contiguous_format),
+                    position_ids=pos_ids[:,block_loc.start:block_loc.end].clone(memory_format=torch.contiguous_format),
+                    use_cache=True,
+                    past_key_values=past_key_values,
+                    replace_position=(0,0) if backend=='sglang' else replace_position)
+            logits = output.logits
+            # TODO(dulun): we don't need update kv cache for every step.
+            if backend == 'vllm':
+                kv_cache.update(output.past_key_values)
+        if is_cross_block:
+            decoder.decode(logits[:, block_length:], block_loc.start+block_length, block_loc.end, x)
+        else: 
+            if not no_decode:
+                decoder.decode(logits, block_loc.start, block_loc.end, x, prompt_len)
+            else:
+                return output # TODO(ztz debug): monitoring tpf with posttrain approach
+        self.num_forwards += 1
+        self.iter_no += 1
+        return output
+
 class EditBlockDiffusionRunner(BlockRunner):
     """ The class decodes all tokens in a block
 
@@ -1663,12 +1707,13 @@ class EditBlockDiffusionRunner(BlockRunner):
         output = None
         while (block == decoder.mask_id).sum() > 0:
             unroll_k = (block == decoder.mask_id).sum() # ! initialize unroll_k to be block size
+            prompt_len = block.shape[-1] - unroll_k # ! prompt length is the number of prompt tokens in the block
             for unroll_i in range(unroll_k):
                 input_block_mask_number = (block == decoder.mask_id).sum()
                 before_decode_block = block.clone()
-                output = self.diff_iteration.forward(model, decoder, x, kv_cache, block, block_loc, block_id, pos_ids, attn_mask, past_key_values, replace_position, self.backend)
+                output = self.diff_iteration.forward(model, decoder, x, kv_cache, block, block_loc, block_id, pos_ids, attn_mask, past_key_values, replace_position, self.backend, prompt_len)
                 is_identical = torch.equal(before_decode_block, block)
-                if is_identical and (block == decoder.mask_id).sum() == 0:
+                if is_identical:
                     break
             if batch_size > 1:
                 seq_idx, x = select_undecoded(seq_idx, orig_x, x, block, block_loc, decoder.mask_id, writeback=True)
@@ -1677,9 +1722,8 @@ class EditBlockDiffusionRunner(BlockRunner):
                 if len(seq_idx) == 0:
                     break
 
-        if output==None:
-            # force update if output is None
-            output = self.diff_iteration.forward(model, decoder, x, kv_cache, block, block_loc, block_id, pos_ids, attn_mask, past_key_values, replace_position, self.backend)
+        # ! force KV Cache refresh without decoding (prevent further editing)
+        output = self.diff_iteration.forward(model, decoder, x, kv_cache, block, block_loc, block_id, pos_ids, attn_mask, past_key_values, replace_position, self.backend, no_decode=True)
 
         if kv_cache is not None:
             self.cache_update_count += 1
@@ -1740,7 +1784,7 @@ class EditBlockDiffusionLLM(DiffusionLLM):
         self.decoder = decoder
         self.iterator_factory = iterator_factory
         self.cache_factory = cache_factory
-        self.diff_iteration = BlockDiffusionIteration()
+        self.diff_iteration = EditBlockDiffusionIteration()
         self.block_runner = EditBlockDiffusionRunner(self.diff_iteration, early_stop, maximum_unroll, expected_tpf, backend)
         self.early_stop = early_stop
         self.backend = backend

@@ -528,13 +528,18 @@ class EditingParallelDecoder(ParallelDecoder):
         self.eos_id = eos_id
         self.use_float64 = use_float64
 
-    def decode(self, logits, block_start, block_end, x, iter_threshold=None):
+    def decode(self, logits, block_start, block_end, x, prompt_len=0, iter_threshold=None):
         """ Decode the logits in the same block of multiple samples.
         """
         if iter_threshold is None:
             iter_threshold = self.unmask_threshold
         mask_index = (x[:, block_start:block_end] == self.mask_id)
-        token_index = (x[:, block_start:block_end] != self.mask_id)
+        # deal with prompt masking of token_index
+        block_size = block_end - block_start
+        positions = torch.arange(0, block_size, device=x.device).unsqueeze(0) # -> [1, block_size]
+        non_prompt_mask = (positions >= prompt_len).expand(1, -1) #  -> [1, block_size]
+        token_index = (x[:, block_start:block_end] != self.mask_id) & non_prompt_mask # token index should not include prompt
+        
         assert mask_index.shape[1] == logits.shape[1]
 
         curr_x = x[:, block_start:block_end] # * [B, L]
@@ -553,39 +558,7 @@ class EditingParallelDecoder(ParallelDecoder):
         x[:, block_start:block_end] = torch.where(transfer_index, x0, curr_x)
         broadcast_if_needed(x.data)
 
-    def batch_decode(self, logits, block_start, x, block_length, iter_threshold=None):
-        """ Decode the logits in the different blocks of multiple samples, indicated by 1-d block_start tensor.
-        """
-        if iter_threshold is None:
-            iter_threshold = self.unmask_threshold
-        B, T = x.data.shape
-        device = x.data.device
-
-        offset = torch.arange(block_length, device=device).unsqueeze(0) + block_start.unsqueeze(1)  # [B, block_length]
-
-        x_block = torch.gather(x.data, 1, offset.clamp(max=T - 1)) 
-
-        mask_index = (x_block == self.mask_id)
-
-        x0, transfer_index = get_transfer_index_threshold(
-            logits,
-            self.temperature,
-            mask_index,
-            x_block,
-            self.mask_id,
-            threshold=iter_threshold,
-            use_float64=self.use_float64,
-        )
-
-        x_updated = torch.where(transfer_index, x0, x_block)
-
-        x_flat = x.data.view(-1)
-        flat_idx = offset + torch.arange(B, device=device).unsqueeze(1) * T
-        x_flat[flat_idx] = x_updated
-
 # ! Remask Parallel Decoder <END>: TZ -------------------------------------
-
-
 
 class CreditThresholdParallelDecoder(ThresholdParallelDecoder):
     """ This decoder deocdes tokens in parallel based on a threshold + credit.
