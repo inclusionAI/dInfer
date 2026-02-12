@@ -1579,11 +1579,8 @@ class EditBlockDiffusionIteration:
             # TODO(dulun): we don't need update kv cache for every step.
             if backend == 'vllm':
                 kv_cache.update(output.past_key_values)
-        if is_cross_block:
-            decoder.decode(logits[:, block_length:], block_loc.start+block_length, block_loc.end, x)
-        else: 
-            if not no_decode:
-                decoder.decode(logits, block_loc.start, block_loc.end, x, prompt_len)
+        if not no_decode:
+            decoder.decode(logits, block_loc.start, block_loc.end, x, prompt_len)
         self.num_forwards += 1
         self.iter_no += 1
         return output
