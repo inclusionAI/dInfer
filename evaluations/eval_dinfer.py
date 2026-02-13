@@ -91,6 +91,7 @@ def run_benchmark(world_size, rank, gpu_id, tokenizer, args):
             model.load_weights(args.model_name, torch_dtype=torch.bfloat16)
         elif 'llada' == args.model_type:
             model = LLaDAModelLM.from_pretrained(args.model_name, torch_dtype=torch.bfloat16, init_device=device).eval()
+            model.init_h2e_module()
         else:
             raise ValueError('model type not supported')
 
@@ -403,6 +404,7 @@ class DInferEvalHarness(LM):
                     self.model.load_weights(self.model_path, torch_dtype=torch.bfloat16)
                 elif self.model_type == 'llada':
                     self.model = LLaDAModelLM.from_pretrained(model_path, torch_dtype=torch.bfloat16, init_device=str(device)).eval()
+                    self.model.init_h2e_module()
                 else:
                     raise ValueError('model type not supported')
                 self.vllm_config = vllm_config
@@ -708,7 +710,8 @@ class DInferEvalHarness(LM):
                 run_benchmark(1, 0, gpus[0], self.tokenizer, args)
             else:
                 for i, gpu in enumerate(gpus):
-                    p = Process(target=run_benchmark, args=(len(gpus), i, gpu, self.tokenizer, args))
+                    ctx = mp.get_context('spawn')
+                    p = ctx.Process(target=run_benchmark, args=(len(gpus), i, gpu, self.tokenizer, args))
                     p.daemon = True
                     procs.append(p)
                     p.start()

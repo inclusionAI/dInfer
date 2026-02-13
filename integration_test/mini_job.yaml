@@ -1,0 +1,64 @@
+max_jobs: 2
+# use infra mount cmd
+mnt_cmd: mkdir /mnt/infra && mount -t nfs -o vers=3,nolock,proto=tcp,rsize=1048576,wsize=1048576,hard,timeo=600,retrans=2,noresvport 261c114a3a0-cah75.cn-heyuan-alipay.nas.aliyuncs.com:/ /mnt/infra
+
+jobs:
+  # - name: llada2mini-sglang-gsm8k-threshold
+  #   yaml: internal_benchmark/llada2mini-sglang-gsm8k-threshold.yaml
+  #   gpu_num: 4
+
+  # - name: llada2mini-sglang-humaneval-threshold
+  #   yaml: internal_benchmark/llada2mini-sglang-humaneval-threshold.yaml
+  #   gpu_num: 4
+
+  # - name: llada2mini-sglang-mbpp-threshold
+  #   yaml: internal_benchmark/llada2mini-sglang-mbpp-threshold.yaml
+  #   gpu_num: 4
+
+  # - name: llada2mini-sglang-ifeval-threshold
+  #   yaml: internal_benchmark/llada2mini-sglang-ifeval-threshold.yaml
+  #   gpu_num: 4
+  
+  # - name: llada2mini-sglang-cruxeval-threshold
+  #   yaml: internal_benchmark/llada2mini-sglang-cruxeval-threshold.yaml
+  #   gpu_num: 4
+
+  # - name: lladamoe-humaneval-threshold
+  #   yaml: internal_benchmark/lladamoe-humaneval-threshold.yaml
+  #   gpu_num: 4
+
+  # - name: lladamoe-cruxeval-threshold
+  #   yaml: internal_benchmark/lladamoe-cruxeval-threshold.yaml
+  #   gpu_num: 4
+
+  # - name: lladamoe-gsm8k-threshold
+  #   yaml: internal_benchmark/lladamoe-gsm8k-threshold.yaml
+  #   gpu_num: 4
+
+  # - name: lladamoe-ifeval-threshold
+  #   yaml: internal_benchmark/lladamoe-ifeval-threshold.yaml
+  #   gpu_num: 4
+
+  # - name: lladamoe-mbpp-threshold
+  #   yaml: internal_benchmark/lladamoe-mbpp-threshold.yaml
+  #   gpu_num: 4
+
+  # - name: llada-humaneval-threshold
+  #   yaml: internal_benchmark/llada-humaneval-threshold.yaml
+  #   gpu_num: 4
+
+  # - name: llada-cruxeval-threshold
+  #   yaml: internal_benchmark/llada-cruxeval-threshold.yaml
+  #   gpu_num: 4
+
+  # - name: llada-gsm8k-threshold
+  #   yaml: internal_benchmark/llada-gsm8k-threshold.yaml
+  #   gpu_num: 4
+
+  - name: llada-ifeval-threshold
+    yaml: internal_benchmark/llada-ifeval-threshold.yaml
+    gpu_num: 4
+
+  # - name: llada-mbpp-threshold
+  #   yaml: internal_benchmark/llada-mbpp-threshold.yaml
+  #   gpu_num: 4
