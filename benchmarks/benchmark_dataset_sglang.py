@@ -39,15 +39,10 @@ def load_inputs(dataset, tokenizer):
     questions = []
     ids = []
     all_input_ids = []
-    # if "judge_details" in data.keys():
-    #     details_data = data['judge_details']
-    # else:
-    #     details_data = data['details']
     for id, judge_detail in enumerate(data):
         ids.append(id)
         prompt = judge_detail['prompt']
         questions.append(prompt)
-        # prompt = '<role>SYSTEM</role>detailed thinking off<|role_end|><role>HUMAN</role>'+prompt+'<|role_end|><role>ASSISTANT</role>'   
         prompts.append(prompt)
 
         input_ids = tokenizer(prompt)['input_ids']
@@ -170,8 +165,16 @@ def main(world_size, rank, gpu_id, args):
             decoder = CreditThresholdParallelDecoder(temperature=0, threshold=args.threshold, mask_id=156895, eos_id=156892)
         else:
             decoder = ThresholdParallelDecoder(temperature=0, threshold=args.threshold, mask_id=156895, eos_id=156892)
-    elif args.parallel_decoding == 'editing':
+    elif args.parallel_decoding == 'joint_edit':
         decoder = EditingParallelDecoder(temperature=0, unmask_threshold=args.threshold, editing_threshold=args.edit_threshold, mask_id=156895, eos_id=156892)
+    elif args.parallel_decoding == 'mbe':
+        decoder = EditingParallelDecoder(
+            temperature=0,
+            unmask_threshold=args.threshold,
+            editing_threshold=args.edit_threshold,
+            mask_id=156895, 
+            eos_id=156892
+        )
     else:
         decoder = HierarchyDecoder(temperature=0, threshold=args.threshold, low_threshold=args.low_threshold, mask_id=156895, eos_id=156892)
     use_sw = args.prefix_look > 0 or args.after_look > 0 or args.warmup_times > 0
@@ -206,21 +209,22 @@ def main(world_size, rank, gpu_id, args):
                     prefix_look=args.prefix_look, after_look=args.after_look, warmup_steps=args.warmup_times)
             else:
                 dllm = BlockWiseDiffusionLLM(model, decoder, BlockIteratorFactory(start_block_align=True), cache_factory=cache_factory, early_stop=True, use_shift=args.use_shift)
-    elif args.parallel_decoding == 'editing':
+    elif args.parallel_decoding == 'joint_edit':
         dllm = EditBlockDiffusionLLM(model, decoder, BlockIteratorFactory(start_block_align=True, use_block_diffusion=True), cache_factory=cache_factory, early_stop=True, maximum_unroll=1, expected_tpf=15, backend='sglang', mini_batch_size=args.mini_batch_size, prefilling_limit=args.prefilling_limit, use_naive_batching=args.use_naive_batching)
     elif args.parallel_decoding == 'mbe':
-        decoder = EditingParallelDecoder(
-            temperature=0, unmask_threshold=args.threshold,
-            editing_threshold=args.edit_threshold,
-            mask_id=156895, eos_id=156892)
         dllm = MBEBlockDiffusionLLM(
-            model, decoder,
+            model, 
+            decoder,
             BlockIteratorFactory(start_block_align=True, use_block_diffusion=True),
-            cache_factory=cache_factory, early_stop=True,
-            maximum_unroll=1, expected_tpf=15, backend='sglang',
+            cache_factory=cache_factory,
+            early_stop=True,
+            maximum_unroll=1,
+            expected_tpf=15,
+            backend='sglang',
             mini_batch_size=args.mini_batch_size,
             prefilling_limit=args.prefilling_limit,
-            use_naive_batching=args.use_naive_batching)
+            use_naive_batching=args.use_naive_batching
+        )
     else:
         dllm = BlockDiffusionLLM(model, decoder, BlockIteratorFactory(start_block_align=True, use_block_diffusion=True), cache_factory=cache_factory, early_stop=True, maximum_unroll=1, expected_tpf=15, backend='sglang', mini_batch_size=args.mini_batch_size, prefilling_limit=args.prefilling_limit, use_naive_batching=args.use_naive_batching)
     
@@ -553,7 +557,7 @@ if __name__ == '__main__':
         args.model_name = '/mnt/nexus/hongyu/checkpoint/1125-release/LLaDA2.0-flash'
     elif args.config == 47:
         args.cache = 'prefix'
-        args.parallel_decoding = 'editing'
+        args.parallel_decoding = 'joint_edit'
         args.prefix_look = 0
         args.after_look = 0
         args.threshold = 0.5
