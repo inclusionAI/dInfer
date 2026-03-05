@@ -1722,8 +1722,8 @@ class EditBlockDiffusionRunner(BlockRunner):
                 if len(seq_idx) == 0:
                     break
 
-        if not is_identical:
-            output = self.diff_iteration.forward(model, decoder, x, kv_cache, block, block_loc, block_id, pos_ids, attn_mask, past_key_values, replace_position, self.backend, no_decode=True)
+        # ! force KV Cache refresh without decoding (prevent further editing)
+        output = self.diff_iteration.forward(model, decoder, x, kv_cache, block, block_loc, block_id, pos_ids, attn_mask, past_key_values, replace_position, self.backend, no_decode=True)
 
         if kv_cache is not None:
             self.cache_update_count += 1
@@ -2084,7 +2084,6 @@ class MBEBlockDiffusionRunner(BlockRunner):
         prompt_len = block.shape[-1] - (block == decoder.mask_id).sum()# ! prompt length is the number of prompt tokens in the block
         max_post_edit_steps = 16
         post_edit_steps = 0
-        need_kv_update=False
         for step in range(block_length+max_post_edit_steps):
             input_block_mask_number = (block == decoder.mask_id).sum()
             if input_block_mask_number == 0:
@@ -2102,17 +2101,14 @@ class MBEBlockDiffusionRunner(BlockRunner):
                 # If all blocks have been decoded, we can jumpt out.
                 if len(seq_idx) == 0:
                     break
-        
-        if not is_identical:
-            need_kv_update = True
-        las_output = output
+
         max_mbe_steps = 5
 
         if block_id > 0:
             mbe_block_loc = BlockLoc(block_loc.start-block_length, block_loc.end)
             mbe_block = x[:, mbe_block_loc.start:mbe_block_loc.end]
             mbe_replace_position = (mbe_block_loc.start,mbe_block_loc.end)
-
+            
             for _ in range(max_mbe_steps):
                 before_decode_block = mbe_block.clone()
                 output = self.diff_iteration.forward(model, decoder, x, kv_cache, mbe_block, mbe_block_loc, block_id, pos_ids, cross_block_attn_mask, past_key_values, mbe_replace_position, self.backend, prompt_len=0,is_cross_block=True)
@@ -2120,29 +2116,16 @@ class MBEBlockDiffusionRunner(BlockRunner):
                 if is_identical:
                     break
 
-            output = las_output
-            if need_kv_update or (not is_identical):
-                output = self.diff_iteration.forward(model, decoder, x, kv_cache, block, block_loc, block_id, pos_ids, attn_mask, past_key_values, replace_position, self.backend, no_decode=True)
+        # ! force KV Cache refresh without decoding (prevent further editing)
+        output = self.diff_iteration.forward(model, decoder, x, kv_cache, block, block_loc, block_id, pos_ids, attn_mask, past_key_values, replace_position, self.backend, no_decode=True)
 
-            if kv_cache is not None:
-                self.cache_update_count += 1
-                self.hidden_cache_update_count += 1
-                if self.backend=='vllm':
-                    kv_cache.update(output.past_key_values)
-                else:
-                    kv_cache.range_update(output.past_key_values, 0, block_loc.end, block_loc.end - block_loc.start)
-
-        else:
-            if need_kv_update:
-                output = self.diff_iteration.forward(model, decoder, x, kv_cache, block, block_loc, block_id, pos_ids, attn_mask, past_key_values, replace_position, self.backend, no_decode=True)
-
-            if kv_cache is not None:
-                self.cache_update_count += 1
-                self.hidden_cache_update_count += 1
-                if self.backend=='vllm':
-                    kv_cache.update(output.past_key_values)
-                else:
-                    kv_cache.range_update(output.past_key_values, 0, block_loc.end, block_loc.end - block_loc.start)
+        if kv_cache is not None:
+            self.cache_update_count += 1
+            self.hidden_cache_update_count += 1
+            if self.backend=='vllm':
+                kv_cache.update(output.past_key_values)
+            else:
+                kv_cache.range_update(output.past_key_values, 0, block_loc.end, block_loc.end - block_loc.start)
 
 
         eos_idx = torch.any(orig_x[:, block_loc.start:block_loc.end] == decoder.eos_id, dim=1)
