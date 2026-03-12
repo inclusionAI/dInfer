@@ -29,8 +29,11 @@ from dinfer import ThresholdParallelDecoder, BlockDiffusionLLMAttnmask, BlockDif
 import difflib
 import time
 
+from aistudio_checkpoint.aistudio_base_checkpointer import load_checkpoint
 #model_path = '/mnt/dllm/luxiaocheng/moe-mini-v2-e256-1009-fp8-ml4-grouprouter-20T-mdmcpt-block-diffusion-bl32-4k-noshift-100B'
-model_path = '/mnt/infra/dulun.dl/models/dllm-mini/block-diffusion-sft-2k-v2-full-bd/LLaDA2-mini-preview-ep4-v0'
+pcache_path='aistudio://17944488/ci_mini_model'
+model_path = load_checkpoint(resuming_path = pcache_path)+"/LLaDA2-mini-preview-ep4-v0"
+#model_path = '/mnt/infra/dulun.dl/models/dllm-mini/block-diffusion-sft-2k-v2-full-bd/LLaDA2-mini-preview-ep4-v0'
 #model_path = '/mnt/infra/dulun.dl/models/dllm-mini/block-diffusion-sft-2k-v2-full-bd/LLaDA2-mini-preview-ep4-v0'
 dataset_path = '/ossfs/workspace/dumped_prompts'
 dataset='openai_humaneval'
@@ -66,7 +69,7 @@ def test_bd_tpep():
     sample_params1 = SamplingParams(threshold=0.9, cache='prefix', temperature=0., early_stop=True, cont_weight=0, prefix_look=0, 
             after_look=0, warmup_steps=0, enable_torch_compile=True, mask_id=156895, eos_id=156892, parallel_decoding='threshold', 
             use_credit=False, use_bd=True, max_length=max_length+64, ep_size=1, batch_size=batch_size, mini_batch_size=batch_size, use_naive_batching=True)
-    dllm_server1 = DiffusionLLMServing(model_path, model_type='llada2-mini', sample_params=sample_params1, server_port=40570, num_gpus=4, dp_size=1, tpep_size=4, backend='sglang')
+    dllm_server1 = DiffusionLLMServing(model_path, model_type='llada2-mini', sample_params=sample_params1, num_gpus=4, dp_size=1, tpep_size=4, backend='sglang')
 
     out1 = dllm_server1.generate(batch_input_ids, gen_length=64, block_length=32)
     ans1 = []
@@ -79,7 +82,7 @@ def test_bd_tpep():
     sample_params2 = SamplingParams(threshold=0.9, cache='prefix', temperature=0., early_stop=True, cont_weight=0, prefix_look=0, 
             after_look=0, warmup_steps=0, enable_torch_compile=True, mask_id=156895, eos_id=156892, parallel_decoding='threshold', 
             use_credit=False, use_bd=True, max_length=max_length+64, ep_size=1, batch_size=batch_size, mini_batch_size=1, use_naive_batching=False)
-    dllm_server2 = DiffusionLLMServing(model_path, model_type='llada2-mini', sample_params=sample_params2, server_port=40570, num_gpus=4, dp_size=1, tpep_size=4, backend='sglang')
+    dllm_server2 = DiffusionLLMServing(model_path, model_type='llada2-mini', sample_params=sample_params2, num_gpus=4, dp_size=1, tpep_size=4, backend='sglang')
 
     out2 = dllm_server2.generate(batch_input_ids, gen_length=64, block_length=32)
     ans2 = []
@@ -90,7 +93,7 @@ def test_bd_tpep():
     sample_params3 = SamplingParams(threshold=0.9, cache='prefix', temperature=0., early_stop=True, cont_weight=0, prefix_look=0, 
             after_look=0, warmup_steps=0, enable_torch_compile=True, mask_id=156895, eos_id=156892, parallel_decoding='threshold', 
             use_credit=False, use_bd=True, max_length=max_length+64, ep_size=1, batch_size=batch_size, mini_batch_size=batch_size, use_naive_batching=False)
-    dllm_server3 = DiffusionLLMServing(model_path, model_type='llada2-mini', sample_params=sample_params3, server_port=40570, num_gpus=4, dp_size=1, tpep_size=4, backend='sglang')
+    dllm_server3 = DiffusionLLMServing(model_path, model_type='llada2-mini', sample_params=sample_params3, num_gpus=4, dp_size=1, tpep_size=4, backend='sglang')
 
     out3 = dllm_server3.generate(batch_input_ids, gen_length=64, block_length=32)
     ans3 = []

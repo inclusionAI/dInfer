@@ -14,7 +14,7 @@ from dinfer import BlockWiseDiffusionLLM, ThresholdParallelDecoder, HierarchyDec
 from dinfer import DiffusionLLMServing, SamplingParams
 from dinfer.decoding.utils import BlockIteratorFactory
 
-LLADA_MODEL_PATH = "/mnt/infra/myx/models/LLaDA-1.5/"
+LLADA_MODEL_PATH = "/home/admin/LLaDA-1.5/"
 MOE_MODEL_PATH = '/mnt/infra/dulun.dl/models/LLaDA-MoE/fusemoe/step45567_converted_hf_fusemoe'
 
 def get_prompts(tokenizer, mask_id, device, num=1):
@@ -164,7 +164,7 @@ def test_llada_server(setup_llada_reference):
 
     # 2. Test Serving: DP == 1 and TPEP == 1
     print('Test serving: DP == 1 and TPEP == 1')
-    llm = DiffusionLLMServing(model=LLADA_MODEL_PATH, model_type='llada', backend='vllm', sample_params=params, num_gpus=1, server_port=random.randint(40000, 50000))
+    llm = DiffusionLLMServing(model=LLADA_MODEL_PATH, model_type='llada', backend='vllm', sample_params=params, num_gpus=1)
     
     try:
         res = llm.generate(input_ids, gen_length=256, block_length=32)
@@ -193,7 +193,7 @@ def test_moe_server(setup_moe_reference):
 
     # 2. Test Serving: DP == 1 and TPEP == 1
     print('Test serving: DP == 1 and TPEP == 1')
-    llm = DiffusionLLMServing(model=MOE_MODEL_PATH, model_type='llada-moe', backend='vllm', sample_params=params, num_gpus=1, server_port=random.randint(50000, 60000))
+    llm = DiffusionLLMServing(model=MOE_MODEL_PATH, model_type='llada-moe', backend='vllm', sample_params=params, num_gpus=1)
     try:
         res = llm.generate(input_ids, gen_length=256, block_length=32)
         assert res.shape == res1.shape
@@ -205,7 +205,7 @@ def test_moe_server(setup_moe_reference):
     # 3. Test Serving: DP == 2 and TPEP == 1
     input_ids2 = torch.cat([input_ids, input_ids])
     print('Test serving: DP == 2 and TPEP == 1')
-    llm = DiffusionLLMServing(model=MOE_MODEL_PATH, model_type='llada-moe', backend='vllm', sample_params=params, num_gpus=2, dp_size=2, tpep_size=1, server_port=random.randint(50000, 60000))
+    llm = DiffusionLLMServing(model=MOE_MODEL_PATH, model_type='llada-moe', backend='vllm', sample_params=params, num_gpus=2, dp_size=2, tpep_size=1)
     try:
         res2 = llm.generate(input_ids2, gen_length=256, block_length=32)
         # Remove EOS and padding tokens before comparison
@@ -215,7 +215,7 @@ def test_moe_server(setup_moe_reference):
 
     # 4. Test Serving: DP == 2 and TPEP == 2
     print('Test serving: DP == 2 and TPEP == 2 (2 GPUs)')
-    llm = DiffusionLLMServing(model=MOE_MODEL_PATH, model_type='llada-moe', backend='vllm', sample_params=params, num_gpus=2, dp_size=1, tpep_size=2, server_port=random.randint(50000, 60000))
+    llm = DiffusionLLMServing(model=MOE_MODEL_PATH, model_type='llada-moe', backend='vllm', sample_params=params, num_gpus=2, dp_size=1, tpep_size=2)
     try:
         res = llm.generate(input_ids, gen_length=256, block_length=32)
     finally:
@@ -223,7 +223,7 @@ def test_moe_server(setup_moe_reference):
 
     print('Test serving: DP == 2 and TPEP == 2 (4 GPUs)')
     input_ids2 = torch.cat([input_ids, input_ids])
-    llm = DiffusionLLMServing(model=MOE_MODEL_PATH, model_type='llada-moe', backend='vllm', sample_params=params, num_gpus=4, dp_size=2, tpep_size=2, server_port=random.randint(40000, 50000))
+    llm = DiffusionLLMServing(model=MOE_MODEL_PATH, model_type='llada-moe', backend='vllm', sample_params=params, num_gpus=4, dp_size=2, tpep_size=2)
     try:
         res2 = llm.generate(input_ids2, gen_length=256, block_length=32)
         assert torch.all(res2[0][res2[0] != 156892] == res[0][res[0] != 156892])
