@@ -566,7 +566,7 @@ class LLaDA2SparseMoeBlock(nn.Module):
             
     def _forward_router_experts(self, hidden_states: torch.Tensor):
         # router_logits: (num_tokens, n_experts)
-        router_logits = self.gate(hidden_states)
+        router_logits = self.gate(hidden_states.to(self.router_dtype))
         topk_output = self.topk(hidden_states, router_logits)
         # self._save_record(topk_output.topk_ids)
         return self.experts(hidden_states, topk_output)
@@ -922,11 +922,11 @@ class LLaDA2Attention(nn.Module):
                     attention_mask = attention_mask.unsqueeze(1)
             # This code is used to eliminate the impact of cache padding, but with vary cache length, the impact is 
             # limited and has little drop in score. We leave it here for potential future use if there is accuracy issue
-            # key_padding_mask = (k.abs().sum(1, keepdim=True).sum(-1)>0.00001).unsqueeze(2).repeat(1, 1, q.shape[2], 1)
-            # if attention_mask is not None:
-            #     attention_mask = attention_mask & key_padding_mask
-            # else:
-            #     attention_mask = key_padding_mask
+            key_padding_mask = (k.abs().sum(1, keepdim=True).sum(-1)>0.00001).unsqueeze(2).repeat(1, 1, q.shape[2], 1)
+            if attention_mask is not None:
+                attention_mask = attention_mask & key_padding_mask
+            else:
+                attention_mask = key_padding_mask
             attn_output = torch.nn.functional.scaled_dot_product_attention(
                 q,
                 k,
@@ -1678,6 +1678,11 @@ class LLaDA2SGLangLM(nn.Module):
         for name, param in self.named_parameters():
             if '.mlp.correction_bias' in name or 'layernorm.weight' in name:
                 param.data = param.data.to(torch.float32)
+            elif '.gate.' in name:
+                router_dtype = getattr(self.config, "router_dtype", torch.bfloat16)
+                if router_dtype == "fp32":
+                    router_dtype = torch.float32
+                param.data = param.data.to(router_dtype)
             else:
                 param.data = param.data.to(dtype)
 
