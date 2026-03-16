@@ -16,7 +16,7 @@ from dinfer.model.modeling_llada2_moe_sglang import LLaDA2SGLangLM
 from dinfer.decoding.diffusion_runner import ModelRunner, ModelRunnerSGLangKV
 from dinfer import BlockIteratorFactory, KVCacheFactory, BlockDiffusionLLM
 from dinfer import BlockDiffusionLLMSGLangKV
-from dinfer import ThresholdParallelDecoder,CreditThresholdParallelDecoder, HierarchyDecoder, BlockWiseDiffusionLLM, IterSmoothDiffusionLLM, VicinityCacheDiffusionLLM, IterSmoothWithVicinityCacheDiffusionLLM
+from dinfer import ThresholdParallelDecoder,CreditThresholdParallelDecoder,HierarchyDecoder,EditingParallelDecoder, BlockWiseDiffusionLLM, IterSmoothDiffusionLLM, VicinityCacheDiffusionLLM, IterSmoothWithVicinityCacheDiffusionLLM
 
 os.environ['TOKENIZERS_PARALLELISM'] = 'false'
 # os.environ['CUDA_LAUNCH_BLOCKING'] = '1'
@@ -39,15 +39,33 @@ def load_inputs(dataset, tokenizer):
     questions = []
     ids = []
     all_input_ids = []
-    if "judge_details" in data.keys():
-        details_data = data['judge_details']
+    if isinstance(data, list):
+        details_data = data
+    elif isinstance(data, dict):
+        if "judge_details" in data:
+            details_data = data["judge_details"]
+        elif "details" in data:
+            details_data = data["details"]
+        else:
+            raise ValueError("JSON 格式不支持：未找到 'judge_details' 或 'details'")
     else:
-        details_data = data['details']
-    for id, judge_detail in enumerate(details_data):
-        ids.append(id)
-        prompt = judge_detail['prompt']
-        questions.append(prompt)
-        prompt = '<role>SYSTEM</role>detailed thinking off<|role_end|><role>HUMAN</role>'+prompt+'<|role_end|><role>ASSISTANT</role>'   
+        raise ValueError("JSON 顶层必须是 list 或 dict")
+
+    for i, item in enumerate(details_data):
+        ids.append(item.get("idx", i))
+
+        raw_prompt = item["prompt"]
+        questions.append(raw_prompt)
+
+        # 如果原始 prompt 已经带模板，就不重复加
+        if not raw_prompt.startswith("<role>SYSTEM</role>"):
+            prompt = (
+                "<role>SYSTEM</role>detailed thinking off<|role_end|>"
+                "<role>HUMAN</role>" + raw_prompt +
+                "<|role_end|><role>ASSISTANT</role>"
+            )
+        else:
+            prompt = raw_prompt
         prompts.append(prompt)
 
         input_ids = tokenizer(prompt)['input_ids']
@@ -170,7 +188,8 @@ def main(world_size, rank, gpu_id, args):
             decoder = CreditThresholdParallelDecoder(temperature=0, threshold=args.threshold, mask_id=156895, eos_id=156892)
         else:
             decoder = ThresholdParallelDecoder(temperature=0, threshold=args.threshold, mask_id=156895, eos_id=156892)
-
+    elif args.parallel_decoding == 'joint_edit':
+        decoder = EditingParallelDecoder(temperature=0, unmask_threshold=args.threshold, editing_threshold=args.edit_threshold, mask_id=156895, eos_id=156892)
     else:
         decoder = HierarchyDecoder(temperature=0, threshold=args.threshold, low_threshold=args.low_threshold, mask_id=156895, eos_id=156892)
     use_sw = args.prefix_look > 0 or args.after_look > 0 or args.warmup_times > 0
@@ -205,8 +224,11 @@ def main(world_size, rank, gpu_id, args):
                     prefix_look=args.prefix_look, after_look=args.after_look, warmup_steps=args.warmup_times)
             else:
                 dllm = BlockWiseDiffusionLLM(model, decoder, BlockIteratorFactory(start_block_align=True), cache_factory=cache_factory, early_stop=True, use_shift=args.use_shift)
+    elif args.parallel_decoding == 'joint_edit':
+        dllm = BlockDiffusionLLM(model, decoder, BlockIteratorFactory(start_block_align=True, use_block_diffusion=True), cache_factory=cache_factory, early_stop=True, maximum_unroll=1, expected_tpf=15, backend='sglang', mini_batch_size=args.mini_batch_size, prefilling_limit=args.prefilling_limit, use_naive_batching=args.use_naive_batching,edit_mode=True)
     else:
         dllm = BlockDiffusionLLM(model, decoder, BlockIteratorFactory(start_block_align=True, use_block_diffusion=True), cache_factory=cache_factory, early_stop=True, maximum_unroll=1, expected_tpf=15, backend='sglang', mini_batch_size=args.mini_batch_size, prefilling_limit=args.prefilling_limit, use_naive_batching=args.use_naive_batching)
+    
     # warmup for decoding algorithms
     input_ids = torch.randint(0, 100000, (args.mini_batch_size, 64), dtype=torch.long, device=device)
     dllm.generate(input_ids, gen_length=args.gen_len, block_length=args.block_length)
@@ -336,6 +358,7 @@ if __name__ == '__main__':
     parser.add_argument('--after_look', type=int, default=0)
     parser.add_argument('--block_length', type=int, default=64)
     parser.add_argument('--threshold', type=float, default=0.9)
+    parser.add_argument('--edit_threshold', type=float, default=0)
     parser.add_argument('--warmup_times', type=int, default=0)
     parser.add_argument('--low_threshold', type=float, default=0.3)
     parser.add_argument('--cont_weight', type=float, default=0)
@@ -533,6 +556,16 @@ if __name__ == '__main__':
         args.use_bd=True
         args.block_length=32
         args.model_name = '/mnt/nexus/hongyu/checkpoint/1125-release/LLaDA2.0-flash'
+    elif args.config == 47:
+        args.cache = 'prefix'
+        args.parallel_decoding = 'joint_edit'
+        args.prefix_look = 0
+        args.after_look = 0
+        args.threshold = 0.5
+        args.edit_threshold = 0
+        args.warmup_times = 0
+        args.use_bd=True
+        args.block_length=32
     procs = []
     print(args)
 

@@ -727,5 +727,6 @@ class DInferEvalHarness(LM):
 
 
 if __name__ == "__main__":
+    mp.set_start_method("spawn", force=True)
     set_seed(1234)
     cli_evaluate()

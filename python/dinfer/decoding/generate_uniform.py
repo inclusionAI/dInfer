@@ -6,6 +6,7 @@ from transformers.models.layoutlmv2.modeling_layoutlmv2 import relative_position
 
 from .utils import TokenArray, DistAlignedTokenArray, gather_sequence_block
 from .utils import calculate_op_num, BlockLoc
+import copy
 
 logger = logging.getLogger(__name__)
 
@@ -363,74 +364,112 @@ class BaseDiffusionIteration(DiffusionIteration):
         return cache_update_kv, logits
 
 class BlockDiffusionIteration:
-    """ An implementation of block diffusion iteration to decode.
+    """A unified implementation of block diffusion iteration to decode.
     """
-    def __init__(self):
+    def __init__(self, edit_mode=False):
         self.num_forwards = 0
         self.cache_updates = 0
         self.iter_no = 0
+        self.edit_mode = edit_mode
 
-    def forward(self, model, decoder, x, kv_cache, block, block_loc, block_id, pos_ids, attn_mask, past_key_values, replace_position, backend, is_cross_block=False, block_length=32):
-        """ Decode tokens in a forward run on a block.
+    def forward(self, model, decoder, x, kv_cache, block, block_loc, block_id, pos_ids, attn_mask, past_key_values, replace_position, backend, is_cross_block=False, block_length=32, prompt_len=0, no_decode=False):
+        """Decode tokens in a forward run on a block.
 
         The forward run decodes tokens in the input array.
 
         Parameters
         ----------
         model : pytorch model
-            The diffusion LLM
+            The diffusion LLM.
         decoder : ParallelDecoder
-            The decoder
+            The decoder.
         x : TokenArray
             The input tokens. The decoded tokens are also stored in this array.
-        kv_cache: KVCache
-            The KV-cache
+        kv_cache : KVCache
+            The KV-cache.
         block : torch.Tensor
             The input IDs of the tokens in the current decoding block.
         block_loc : BlockLoc
             The start and the end of the location of the decoding block.
         block_id : int
-            The block ID
-        pos_ids: torch.Tensor
+            The block ID.
+        pos_ids : torch.Tensor
             The position IDs of all the tokens.
-        attn_mask: torch.Tensor
-            The attention mask of all the tokens. 
-        past_key_values: List[List[torch.Tensor]]
+        attn_mask : torch.Tensor
+            The attention mask of all the tokens.
+        past_key_values : List[List[torch.Tensor]]
             The key-values required to decode the specified block.
-        replace_position: torch.Tensor 
-            The tensor indicates the valid locations in the returned key-values.
+        replace_position : torch.Tensor
+            The tensor that indicates the valid locations in the returned
+            key-values.
+        backend : str
+            Inference backend. Options include 'vllm', 'sglang'.
+        is_cross_block : bool, optional
+            If True, the block spans the previous and current decoding block,
+            enabling cross-block attention. In standard mode only the current
+            block's tokens (second half of logits) are decoded; in edit mode
+            the entire block is decoded to allow back-editing. Default is False.
+        block_length : int, optional
+            The length of a single block. Used in standard cross-block mode to
+            split logits into previous-block and current-block portions.
+            Default is 32.
+        prompt_len : int, optional
+            The number of prompt tokens in the block. Used in edit mode to
+            protect prompt tokens from being overwritten during decoding.
+            Default is 0 (no protection, standard generation behavior).
+        no_decode : bool, optional
+            If True, skip the decode step and only perform a model forward pass.
+            Used for a forced KV-cache refresh without modifying any token,
+            e.g. after the last iteration of a block to prevent further editing.
+            Only effective in edit mode. Default is False.
         """
+        # ── 1. Model forward ──────────────────────────────────────────────────
         if kv_cache is None:
-            output = model(x.data[:, :block_loc.end], 
-                attention_mask=attn_mask[:,:block_loc.end,:block_loc.end],
-                position_ids=pos_ids[:, :block_loc.end])
+            output = model(
+                x.data[:, :block_loc.end],
+                attention_mask=attn_mask[:, :block_loc.end, :block_loc.end],
+                position_ids=pos_ids[:, :block_loc.end],
+            )
             logits = output.logits[:, block_loc.start:block_loc.end]
         else:
             if is_cross_block:
-                output = model(block.clone(memory_format=torch.contiguous_format),
-                    position_ids=pos_ids[:,block_loc.start:block_loc.end].clone(memory_format=torch.contiguous_format),
+                # Cross-block forward: include previous block in attention context
+                output = model(
+                    block.clone(memory_format=torch.contiguous_format),
+                    position_ids=pos_ids[:, block_loc.start:block_loc.end].clone(
+                        memory_format=torch.contiguous_format
+                    ),
                     use_cache=True,
                     past_key_values=past_key_values,
                     attention_mask=attn_mask,
-                    replace_position=(0,0) if backend=='sglang' else replace_position)
+                    replace_position=(0, 0) if backend == "sglang" else replace_position,
+                )
             else:
-                output = model(block.clone(memory_format=torch.contiguous_format),
-                    position_ids=pos_ids[:,block_loc.start:block_loc.end].clone(memory_format=torch.contiguous_format),
+                output = model(
+                    block.clone(memory_format=torch.contiguous_format),
+                    position_ids=pos_ids[:, block_loc.start:block_loc.end].clone(
+                        memory_format=torch.contiguous_format
+                    ),
                     use_cache=True,
                     past_key_values=past_key_values,
-                    replace_position=(0,0) if backend=='sglang' else replace_position)
+                    replace_position=(0, 0) if backend == "sglang" else replace_position,
+                )
             logits = output.logits
-            # TODO(dulun): we don't need update kv cache for every step.
-            if backend == 'vllm':
+            # TODO(dulun): we don't need to update kv cache for every step.
+            if backend == "vllm":
                 kv_cache.update(output.past_key_values)
-        if is_cross_block:
-            decoder.decode(logits[:, block_length:], block_loc.start+block_length, block_loc.end, x)
-        else: 
-            decoder.decode(logits, block_loc.start, block_loc.end, x)
+
+        # ── 2. Decode ─────────────────────────────────────────────────────────
+        if not no_decode:
+            if is_cross_block and not self.edit_mode:
+                decoder.decode(logits[:, block_length:], block_loc.start + block_length, block_loc.end, x)
+            else:
+                decoder.decode(logits, block_loc.start, block_loc.end, x,
+                            **({'prompt_len': prompt_len} if self.edit_mode else {}))
+
         self.num_forwards += 1
         self.iter_no += 1
         return output
-
 
 class ShiftDiffusionIteration(DiffusionIteration):
     """ A shift implementation of diffusion iteration to decode.
@@ -831,7 +870,6 @@ class IterSmoothWithVicinityCacheDiffusionLLM(IterSmoothDiffusionLLM):
     def cache_updates(self):
         return self.diff_iteration.cache_updates
 
-
 class BlockWiseDiffusionLLMWithSP(DiffusionLLM):
     """ Diffusion LLM inference with sequence parallel.
 
@@ -956,7 +994,6 @@ class BlockDiffusionLLMAttnmask(DiffusionLLM):
         logger.info(f'The number of diffusion iterations: {self.num_forwards}')
         return x.get_generated_tokens()
 
-
 def gather_blocks(x: torch.Tensor, idx: torch.Tensor, block_length: int) -> torch.Tensor:
     # Gather blocks from a batch to form a mini-batch input ids, select on block from each sequence,
     # idx is a 1-d tensor indicating the block start position of each sequence, block length indecates the length of a block
@@ -1015,13 +1052,16 @@ class BlockDiffusionLLM(DiffusionLLM):
         If True, uses naive batching; otherwise, uses dynamic batching.
     """
     def __init__(self, model, decoder, iterator_factory, cache_factory, early_stop=True, maximum_unroll=1, expected_tpf=15, backend='vllm', 
-                 mini_batch_size=4, prefilling_limit=128, use_naive_batching=True):
+                 mini_batch_size=4, prefilling_limit=128, use_naive_batching=True,edit_mode=False):
         self.model = model
         self.decoder = decoder
         self.iterator_factory = iterator_factory
         self.cache_factory = cache_factory
-        self.diff_iteration = BlockDiffusionIteration()
-        self.block_runner = BlockDiffusionRunner(self.diff_iteration, early_stop, maximum_unroll, expected_tpf, backend)
+        self.diff_iteration = BlockDiffusionIteration(edit_mode=edit_mode)
+        if edit_mode:
+            self.block_runner = EditBlockDiffusionRunner(self.diff_iteration, early_stop, maximum_unroll, expected_tpf, backend)
+        else:
+            self.block_runner = BlockDiffusionRunner(self.diff_iteration, early_stop, maximum_unroll, expected_tpf, backend)
         self.early_stop = early_stop
         self.backend = backend
         self.mini_batch_size = mini_batch_size
@@ -1203,7 +1243,6 @@ class BlockDiffusionLLM(DiffusionLLM):
                 
         logger.info(f'The number of diffusion iterations: {self.num_forwards}')
         return x.get_generated_tokens()
-
 
 # ============================================================================
 # SGLang-based implementations for better KV-cache management and CUDA graph
@@ -1444,7 +1483,6 @@ class BlockDiffusionRunnerSGLangKV(BlockRunner):
             orig_x[eos_idx, block_loc.end:] = decoder.eos_id
         return eos_idx
 
-
 class BlockDiffusionLLMSGLangKV(DiffusionLLM):
     """ SGLang KV-cache management based Diffusion LLM inference.
     
@@ -1544,3 +1582,87 @@ class BlockDiffusionLLMSGLangKV(DiffusionLLM):
         if kv_cache is not None and hasattr(kv_cache, "release"):
             kv_cache.release()
         return x.get_generated_tokens()
+
+class EditBlockDiffusionRunner(BlockDiffusionRunner):
+    """Edit mode runner: allow back-editing inside current block."""
+
+    def decode(self, model, decoder, x, kv_cache, block, block_loc, block_id, pos_ids, attn_mask, block_length=32, cross_block_attn_mask=None):
+        """ Decode all tokens in a block.
+
+        Parameters
+        ----------
+        model : pytorch model
+            The diffusion LLM
+        decoder : ParallelDecoder
+            The decoder
+        x : TokenArray
+            The input tokens. The decoded tokens are also stored in this array.
+        kv_cache: KVCache
+            The KV-cache
+        block : torch.Tensor
+            The input IDs of the tokens in the current decoding block.
+        block_loc : BlockLoc
+            The start and the end of the location of the decoding block.
+        block_id : int
+            The block ID
+        pos_ids: torch.Tensor
+            The position IDs of all the tokens.
+        attn_mask: torch.Tensor
+            The attention mask of all the tokens. 
+        Returns
+        -------
+        torch.Tensor : a bool tensor that indicates whether the sequences have finished decoding.
+        """
+        orig_x = x
+        seq_idx = torch.arange(x.batch_size, device=block.device)
+        seq_idx, x = select_undecoded(seq_idx, orig_x, x, block, block_loc, decoder.mask_id, writeback=False)
+        block = x[:, block_loc.start:block_loc.end]
+        batch_size = x.batch_size
+
+        if kv_cache is not None:
+            kv_cache.extend_cache(block_loc.end)
+            past_key_values, replace_position = kv_cache.get_key_values(block_loc.start, block_loc.end)
+        else:
+            past_key_values, replace_position = None, None
+
+        input_block_mask_number = 0
+        output = None
+
+        prompt_len = block.shape[-1] - (block == decoder.mask_id).sum()# ! prompt length is the number of prompt tokens in the block
+        max_post_edit_steps = 16
+        post_edit_steps = 0
+        for step in range(block_length+max_post_edit_steps):
+            input_block_mask_number = (block == decoder.mask_id).sum()
+            if input_block_mask_number == 0:
+                post_edit_steps += 1
+            if post_edit_steps > max_post_edit_steps:
+                break
+            before_decode_block = block.clone()
+            output = self.diff_iteration.forward(model, decoder, x, kv_cache, block, block_loc, block_id, pos_ids, attn_mask, past_key_values, replace_position, self.backend, prompt_len=prompt_len)
+            is_identical = torch.equal(before_decode_block, block)
+            if is_identical:
+                break
+            if batch_size > 1:
+                seq_idx, x = select_undecoded(seq_idx, orig_x, x, block, block_loc, decoder.mask_id, writeback=True)
+                block = x[:, block_loc.start:block_loc.end]
+                # If all blocks have been decoded, we can jumpt out.
+                if len(seq_idx) == 0:
+                    break
+
+        if not is_identical:
+            output = self.diff_iteration.forward(model, decoder, x, kv_cache, block, block_loc, block_id, pos_ids, attn_mask, past_key_values, replace_position, self.backend, no_decode=True)
+
+        if kv_cache is not None:
+            self.cache_update_count += 1
+            self.hidden_cache_update_count += 1
+            if self.backend=='vllm':
+                kv_cache.update(output.past_key_values)
+            else:
+                kv_cache.range_update(output.past_key_values, 0, block_loc.end, block_loc.end - block_loc.start)
+
+
+        eos_idx = torch.any(orig_x[:, block_loc.start:block_loc.end] == decoder.eos_id, dim=1)
+        if self.early_stop:
+            orig_x[eos_idx, block_loc.end:] = decoder.eos_id
+
+        return eos_idx
