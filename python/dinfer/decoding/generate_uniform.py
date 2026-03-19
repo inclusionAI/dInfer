@@ -1992,6 +1992,7 @@ class MBEBlockDiffusionRunner(BlockRunner):
         self.cache_update_count = 0
         self.hidden_cache_update_count = 0
         self.need_cross_block_update = False
+        self.init_prompt = 0
 
     def prefill(self, model, prefilling_x, kv_cache, pos_ids, attn_mask, prefilling_limit, block_length):
         """ Prefill for KV Cache
@@ -2089,6 +2090,8 @@ class MBEBlockDiffusionRunner(BlockRunner):
         output = None
 
         prompt_len = block.shape[-1] - (block == decoder.mask_id).sum()# ! prompt length is the number of prompt tokens in the block
+        if block_id == 0:
+            self.init_prompt = prompt_len
         max_post_edit_steps = 16
         post_edit_steps = 0
         for step in range(block_length+max_post_edit_steps):
@@ -2117,10 +2120,12 @@ class MBEBlockDiffusionRunner(BlockRunner):
             mbe_block_loc = BlockLoc(block_loc.start-block_length, block_loc.end)
             mbe_block = x[:, mbe_block_loc.start:mbe_block_loc.end]
             mbe_replace_position = (mbe_block_loc.start,mbe_block_loc.end)
-            
+            prompt_len = 0
+            if block_id == 1:
+                prompt_len = self.init_prompt
             for _ in range(max_mbe_steps):
                 before_decode_block = mbe_block.clone()
-                output = self.diff_iteration.forward(model, decoder, x, kv_cache, mbe_block, mbe_block_loc, block_id, pos_ids, cross_block_attn_mask, past_key_values, mbe_replace_position, self.backend, is_cross_block=True, prompt_len=0)
+                output = self.diff_iteration.forward(model, decoder, x, kv_cache, mbe_block, mbe_block_loc, block_id, pos_ids, cross_block_attn_mask, past_key_values, mbe_replace_position, self.backend, is_cross_block=True, prompt_len=prompt_len)
                 is_identical = torch.equal(before_decode_block, mbe_block)
                 if is_identical:
                     break
