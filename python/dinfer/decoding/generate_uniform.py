@@ -2117,12 +2117,28 @@ class MBEBlockDiffusionRunner(BlockRunner):
         max_mbe_steps = 5
 
         if block_id > 0:
-            mbe_block_loc = BlockLoc(block_loc.start-block_length, block_loc.end)
+            mbe_block_id = max(0,block_id - 1)
+            mbe_block_len = (block_id - mbe_block_id + 1) * block_length
+            # Calculate the actual block location for MBE
+            mbe_block_start = block_loc.end - mbe_block_len
+            mbe_block_loc = BlockLoc(mbe_block_start, block_loc.end)
             mbe_block = x[:, mbe_block_loc.start:mbe_block_loc.end]
-            mbe_replace_position = (mbe_block_loc.start,mbe_block_loc.end)
+            mbe_replace_position = (mbe_block_loc.start, mbe_block_loc.end)
             prompt_len = 0
-            if block_id == 1:
+            if mbe_block_id == 0:
                 prompt_len = self.init_prompt
+            # Recalculate cross_block_attn_mask for the selected mbe_block
+            # The original cross_block_attn_mask was for block_id-1, not for the selected mbe_block_id
+            if self.backend == 'vllm':
+                cross_block_attn_mask = attn_mask[:,mbe_block_loc.start:mbe_block_loc.end, :mbe_block_loc.end]
+            else:
+                kv_head_num = kv_cache.past_key_values._data.shape[4]
+                cross_block_attn_mask = torch.ones(batch_size, mbe_block_len, kv_head_num, device=x.device,dtype=torch.bool)
+                # edit2
+                # cross_block_attn_mask[:,0 : block_length,-(mbe_block_len-block_length) : - block_length,] = False
+                # for i in range(block_length, mbe_block_len - block_length, block_length):
+                    # cross_block_attn_mask[:,i : i + block_length, -(mbe_block_len-(i+block_length)) : ,] = False
+
             for _ in range(max_mbe_steps):
                 before_decode_block = mbe_block.clone()
                 output = self.diff_iteration.forward(model, decoder, x, kv_cache, mbe_block, mbe_block_loc, block_id, pos_ids, cross_block_attn_mask, past_key_values, mbe_replace_position, self.backend, is_cross_block=True, prompt_len=prompt_len)
