@@ -16,6 +16,10 @@ from .decoding.generate_uniform import DiffusionLLM, BlockWiseDiffusionLLM, Vici
 from .decoding.generate_uniform import BlockDiffusionLLMSGLangKV
 from .decoding.generate_uniform import IterSmoothDiffusionLLM, IterSmoothWithVicinityCacheDiffusionLLM
 
-from .decoding.serving import DiffusionLLMServing, SamplingParams
+def __getattr__(name):
+    if name in {"DiffusionLLMServing", "SamplingParams"}:
+        from .decoding import serving
+        return getattr(serving, name)
+    raise AttributeError(name)
 
 from .decoding.utils import BlockIteratorFactory, KVCacheFactory

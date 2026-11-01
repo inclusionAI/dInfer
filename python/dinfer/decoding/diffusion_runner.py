@@ -1,4 +1,4 @@
-﻿import torch
+import torch
 import gc
 from contextlib import contextmanager
 from typing import Optional, Dict, Any, List, Callable
@@ -10,7 +10,14 @@ from sglang.srt.utils import (
     is_hip,
 )
 import bisect
-from sglang.srt.layers.torchao_utils import save_gemlite_cache
+try:
+    from sglang.srt.layers.torchao_utils import save_gemlite_cache
+except ImportError:
+    # Recent SGLang removed this optional quantization-cache writer.
+    # The missing helper only persists optional GemLite compilation caches.
+    def save_gemlite_cache():
+        return None
+
 from sglang.srt.distributed import (
     get_tensor_model_parallel_rank,
     get_tp_group,

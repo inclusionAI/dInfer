@@ -19,6 +19,7 @@
 # limitations under the License.
 """ SGLang LLaDA2 model."""
 import logging
+import inspect
 from typing import Any, Dict, Iterable, Optional, Tuple, Union
 
 import torch
@@ -979,7 +980,14 @@ class LLaDA2Block(nn.Module):
             config, layer_id=layer_id - 1, is_nextn=False
         )
 
+        scatter_kwargs = {}
+        if "is_next_layer_sparse" in inspect.signature(LayerScatterModes.init_new).parameters:
+            scatter_kwargs["is_next_layer_sparse"] = (
+                self._is_layer_sparse(config, layer_id=layer_id + 1, is_nextn=False)
+                if layer_id + 1 < config.num_hidden_layers else None
+            )
         self.layer_scatter_modes = LayerScatterModes.init_new(
+            **scatter_kwargs,
             layer_id=layer_id,
             num_layers=config.num_hidden_layers,
             is_layer_sparse=self.is_layer_sparse,

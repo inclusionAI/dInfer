@@ -38,6 +38,10 @@ class DiffusionLLM:
             EOS and any tokens after EOS have been removed.
         '''
 
+def generated_eos_seen(x, decoded_end, eos_id):
+    """Stop only for generated EOS, including an EOS back-edited into the left block."""
+    return torch.any(x[:, x.prompt.shape[1]:decoded_end] == eos_id, dim=1)
+
 def select_undecoded(seq_idx, orig_x, x, block, block_loc, mask_id, writeback=False):
     if x.batch_size == 1:
         return seq_idx, x
@@ -1742,7 +1746,7 @@ class EditBlockDiffusionRunner(BlockRunner):
                 kv_cache.range_update(output.past_key_values, 0, block_loc.end, block_loc.end - block_loc.start)
 
 
-        eos_idx = torch.any(orig_x[:, block_loc.start:block_loc.end] == decoder.eos_id, dim=1)
+        eos_idx = generated_eos_seen(orig_x, block_loc.end, decoder.eos_id)
         if self.early_stop:
             orig_x[eos_idx, block_loc.end:] = decoder.eos_id
 
@@ -1843,6 +1847,8 @@ class EditBlockDiffusionLLM(DiffusionLLM):
         
         # We need to reset iter_no at the beginning of generating a sequence.
         self.diff_iteration.iter_no = 0
+        stop_reason = 'length'
+        last_decoded_end = prefill_length
         for block_id, (block_loc, block) in enumerate(it):
             self.decoder.block_init(block, block_id)
             if self.backend == 'vllm':
@@ -1851,9 +1857,16 @@ class EditBlockDiffusionLLM(DiffusionLLM):
                 cross_block_attn_mask = torch.ones(batch_size, 2*block_length, kv_cache.past_key_values._data.shape[4], device=prompt.device, dtype=torch.bool)
                 cross_block_attn_mask[:, :block_length, -block_length:].fill_(False)
             decode_compl = self.block_runner.decode(self.model, self.decoder, x, kv_cache, block, block_loc, block_id, pos_ids, bd_attn_mask, block_length, cross_block_attn_mask)
+            last_decoded_end = block_loc.end
             if torch.all(decode_compl) and self.early_stop:
+                stop_reason = 'eos'
                 break
         logger.info(f'The number of diffusion iterations: {self.num_forwards}')
+        self.last_generation_trace = {
+            'raw_output_token_ids': x.data[:, :last_decoded_end].detach().clone(),
+            'decoded_end': last_decoded_end,
+            'stop_reason': stop_reason,
+        }
         return x.get_generated_tokens()
     @ torch.no_grad()
     def dynamic_batching_generate(self, prompt, gen_length=128, block_length=128):
@@ -1986,13 +1999,91 @@ class MBEBlockDiffusionRunner(BlockRunner):
     expected_tpf : int
         The expected TPF for loop unrolling.
     """
-    def __init__(self, diff_iteration, early_stop, maximum_unroll, expected_tpf, backend):
+    def __init__(self, diff_iteration, early_stop, maximum_unroll, expected_tpf, backend, max_post_edit_steps=16):
         super().__init__(diff_iteration, early_stop, maximum_unroll, expected_tpf)
+        if max_post_edit_steps < 0:
+            raise ValueError("max_post_edit_steps must be nonnegative")
+        self.max_post_edit_steps = max_post_edit_steps
+        if backend != 'sglang':
+            raise ValueError("MBE KV pruning requires the SGLang backend")
+        self.prune_stats = dict(terminal_windows=0, reuse_both=0, right_only=0,
+                                full_refresh=0, terminal_first_block=0,
+                                saved_forwards=0)
         self.backend = backend
         self.cache_update_count = 0
         self.hidden_cache_update_count = 0
         self.need_cross_block_update = False
         self.init_prompt = 0
+        self.window_refresh_count = 0
+        self.window_refresh_left_forwards = 0
+        self.window_refresh_right_forwards = 0
+
+    def refresh_edited_window(self, model, decoder, x, kv_cache, window_start,
+                              window_end, prefix_snapshot, pos_ids, attn_mask,
+                              block_length):
+        """Restore P, then encode final A and B separately with standard block context."""
+        prefix = [prefix_snapshot[layer, kind]
+                  for layer in range(prefix_snapshot.shape[0]) for kind in range(2)]
+        kv_cache.range_update(prefix, 0, window_start, 0)
+        for index, start in enumerate(range(window_start, window_end, block_length)):
+            end = start + block_length
+            kv_cache.extend_cache(end)
+            past, replace = kv_cache.get_key_values(start, end)
+            loc = BlockLoc(start, end)
+            output = self.diff_iteration.forward(
+                model, decoder, x, kv_cache, x[:, start:end], loc, 0,
+                pos_ids, attn_mask, past, replace, self.backend, no_decode=True)
+            kv_cache.range_update(output.past_key_values, 0, end, block_length)
+            if index == 0:
+                self.window_refresh_left_forwards += 1
+            else:
+                self.window_refresh_right_forwards += 1
+        self.window_refresh_count += 1
+        self.cache_update_count += 2
+        self.hidden_cache_update_count += 2
+
+    @staticmethod
+    def _kv_list(tensor):
+        return [tensor[l, k] for l in range(tensor.shape[0]) for k in range(2)]
+
+    def refresh_or_reuse(self, model, decoder, x, kv_cache, start, end,
+                        prefix_A, cached_A_tokens, last_B_input, last_B_KV,
+                        terminal, pos_ids, attn_mask, B):
+        # prefix_A was snapshotted before joint editing; it is the valid
+        # standard-block cache through A, not the joint forward's output.
+        if terminal:
+            self.window_refresh_count += 1
+            self.prune_stats['terminal_windows'] += 1
+            self.prune_stats['saved_forwards'] += 2
+            return
+        same_A = torch.equal(x[:, start:start+B], cached_A_tokens)
+        same_B_input = torch.equal(x[:, start+B:end], last_B_input)
+        if same_A and same_B_input:
+            raw = torch.cat([prefix_A, last_B_KV], dim=4)
+            kv_cache.range_update(self._kv_list(raw), 0, end, 0)
+            self.window_refresh_count += 1
+            self.prune_stats['reuse_both'] += 1
+            self.prune_stats['saved_forwards'] += 2
+        elif same_A:
+            kv_cache.range_update(self._kv_list(prefix_A), 0, start+B, 0)
+            kv_cache.extend_cache(end)
+            past, replace = kv_cache.get_key_values(start+B, end)
+            output = self.diff_iteration.forward(
+                model, decoder, x, kv_cache, x[:, start+B:end],
+                BlockLoc(start+B, end), 0, pos_ids, attn_mask,
+                past, replace, self.backend, no_decode=True)
+            kv_cache.range_update(output.past_key_values, 0, end, B)
+            self.window_refresh_count += 1
+            self.window_refresh_right_forwards += 1
+            self.cache_update_count += 1
+            self.hidden_cache_update_count += 1
+            self.prune_stats['right_only'] += 1
+            self.prune_stats['saved_forwards'] += 1
+        else:
+            self.refresh_edited_window(model, decoder, x, kv_cache, start, end,
+                                      prefix_A[:, :, :, :, :start],
+                                      pos_ids, attn_mask, B)
+            self.prune_stats['full_refresh'] += 1
 
     def prefill(self, model, prefilling_x, kv_cache, pos_ids, attn_mask, prefilling_limit, block_length):
         """ Prefill for KV Cache
@@ -2092,7 +2183,7 @@ class MBEBlockDiffusionRunner(BlockRunner):
         prompt_len = block.shape[-1] - (block == decoder.mask_id).sum()# ! prompt length is the number of prompt tokens in the block
         if block_id == 0:
             self.init_prompt = prompt_len
-        max_post_edit_steps = 16
+        max_post_edit_steps = self.max_post_edit_steps
         post_edit_steps = 0
         for step in range(block_length+max_post_edit_steps):
             input_block_mask_number = (block == decoder.mask_id).sum()
@@ -2113,7 +2204,16 @@ class MBEBlockDiffusionRunner(BlockRunner):
                     break
 
         need_kv_update = not is_identical
-        old_output = copy.deepcopy(output.past_key_values)
+        old_output = copy.deepcopy(output.past_key_values) if block_id == 0 else None
+        if block_id > 0:
+            cached_A_tokens = x[:, block_loc.start-block_length:block_loc.start].clone()
+            prefix_A = kv_cache.past_key_values._data[:, :, :, :, :block_loc.start].clone()
+            last_B_input = before_decode_block
+            # Preserve only the last single-block pass's B KV before CUDA
+            # graph replays can overwrite its output buffers.
+            tails = [t[:, :, -block_length:, :] for t in output.past_key_values]
+            shape = tails[0].shape
+            last_B_KV = torch.stack(tails).reshape(len(tails)//2, 2, *shape)
         max_mbe_steps = 5
 
         if block_id > 0:
@@ -2122,6 +2222,8 @@ class MBEBlockDiffusionRunner(BlockRunner):
             # Calculate the actual block location for MBE
             mbe_block_start = block_loc.end - mbe_block_len
             mbe_block_loc = BlockLoc(mbe_block_start, block_loc.end)
+            # Never commit bidirectional joint-pass KV. Preserve only the
+            # window's valid pre-joint standard-block cache for dependency checks.
             mbe_block = x[:, mbe_block_loc.start:mbe_block_loc.end]
             mbe_replace_position = (mbe_block_loc.start, mbe_block_loc.end)
             prompt_len = 0
@@ -2147,12 +2249,22 @@ class MBEBlockDiffusionRunner(BlockRunner):
                     break
                 need_kv_update = True
 
-        if need_kv_update:
+        eos_idx = generated_eos_seen(orig_x, block_loc.end, decoder.eos_id)
+        terminal = ((self.early_stop and bool(torch.all(eos_idx)))
+                    or block_loc.end >= orig_x.total_length)
+        if block_id > 0:
+            self.refresh_or_reuse(model, decoder, x, kv_cache,
+                mbe_block_start, block_loc.end, prefix_A, cached_A_tokens,
+                last_B_input, last_B_KV, terminal, pos_ids, attn_mask, block_length)
+        elif terminal:
+            self.prune_stats['terminal_first_block'] += 1
+            self.prune_stats['saved_forwards'] += int(need_kv_update)
+        elif need_kv_update:
             output = self.diff_iteration.forward(model, decoder, x, kv_cache, block, block_loc, block_id, pos_ids, attn_mask, past_key_values, replace_position, self.backend, no_decode=True).past_key_values
         else:
             output = old_output
 
-        if kv_cache is not None:
+        if kv_cache is not None and block_id == 0 and not terminal:
             self.cache_update_count += 1
             self.hidden_cache_update_count += 1
             if self.backend=='vllm':
@@ -2161,7 +2273,6 @@ class MBEBlockDiffusionRunner(BlockRunner):
                 kv_cache.range_update(output, 0, block_loc.end, block_loc.end - block_loc.start)
 
 
-        eos_idx = torch.any(orig_x[:, block_loc.start:block_loc.end] == decoder.eos_id, dim=1)
         if self.early_stop:
             orig_x[eos_idx, block_loc.end:] = decoder.eos_id
 
@@ -2192,7 +2303,7 @@ class MBEBlockDiffusionLLM(DiffusionLLM):
         Maximum number of forwards to unroll at a time, to reduce cuda graph overhead.
     expected_tpf : int, default=15
         Expected tokens per forward pass, used for controling unrolling).
-    backend : str, default='vllm'
+    backend : str, default='sglang'
         Inference backend. Options include 'vllm', 'sglang'
     mini_batch_size : int, default=4
         Size of mini-batches used in dynamic batching.
@@ -2201,14 +2312,14 @@ class MBEBlockDiffusionLLM(DiffusionLLM):
     use_naive_batching : bool, default=True
         If True, uses naive batching; otherwise, uses dynamic batching.
     """
-    def __init__(self, model, decoder, iterator_factory, cache_factory, early_stop=True, maximum_unroll=1, expected_tpf=15, backend='vllm', 
-                 mini_batch_size=4, prefilling_limit=128, use_naive_batching=True):
+    def __init__(self, model, decoder, iterator_factory, cache_factory, early_stop=True, maximum_unroll=1, expected_tpf=15, backend='sglang',
+                 mini_batch_size=4, prefilling_limit=128, use_naive_batching=True, max_post_edit_steps=16):
         self.model = model
         self.decoder = decoder
         self.iterator_factory = iterator_factory
         self.cache_factory = cache_factory
         self.diff_iteration = BlockDiffusionIteration(edit_mode=True)
-        self.block_runner = MBEBlockDiffusionRunner(self.diff_iteration, early_stop, maximum_unroll, expected_tpf, backend)
+        self.block_runner = MBEBlockDiffusionRunner(self.diff_iteration, early_stop, maximum_unroll, expected_tpf, backend, max_post_edit_steps)
         self.early_stop = early_stop
         self.backend = backend
         self.mini_batch_size = mini_batch_size
@@ -2262,6 +2373,8 @@ class MBEBlockDiffusionLLM(DiffusionLLM):
         
         # We need to reset iter_no at the beginning of generating a sequence.
         self.diff_iteration.iter_no = 0
+        stop_reason = 'length'
+        last_decoded_end = prefill_length
         for block_id, (block_loc, block) in enumerate(it):
             self.decoder.block_init(block, block_id)
             if self.backend == 'vllm':
@@ -2269,9 +2382,16 @@ class MBEBlockDiffusionLLM(DiffusionLLM):
             else:
                 cross_block_attn_mask = torch.ones(batch_size, 2*block_length, kv_cache.past_key_values._data.shape[4], device=prompt.device, dtype=torch.bool)
             decode_compl = self.block_runner.decode(self.model, self.decoder, x, kv_cache, block, block_loc, block_id, pos_ids, bd_attn_mask, block_length, cross_block_attn_mask)
+            last_decoded_end = block_loc.end
             if torch.all(decode_compl) and self.early_stop:
+                stop_reason = 'eos'
                 break
         logger.info(f'The number of diffusion iterations: {self.num_forwards}')
+        self.last_generation_trace = {
+            'raw_output_token_ids': x.data[:, :last_decoded_end].detach().clone(),
+            'decoded_end': last_decoded_end,
+            'stop_reason': stop_reason,
+        }
         return x.get_generated_tokens()
     @ torch.no_grad()
     def dynamic_batching_generate(self, prompt, gen_length=128, block_length=128):

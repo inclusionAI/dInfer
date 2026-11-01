@@ -91,10 +91,20 @@ class TokenArray:
 
     def get_generated_tokens(self):
         if self.batch_size == 1:
-            return self.data[self.data != self.eos_id].unsqueeze(0)
+            # Prompt EOS markers are input, not generation stop markers.
+            prompt_length = self.prompt.shape[1]
+            positions = (self.data[0, prompt_length:] == self.eos_id).nonzero(as_tuple=True)[0]
+            end = prompt_length + int(positions[0]) if positions.numel() else self.data.shape[1]
+            return self.data[:, :end]
         else:
-            self.data[self.data == self.mask_id] = self.eos_id
-            return self.data
+            result = self.data.clone()
+            prompt_length = self.prompt.shape[1]
+            for row in range(self.batch_size):
+                positions = (result[row, prompt_length:] == self.eos_id).nonzero(as_tuple=True)[0]
+                if positions.numel():
+                    result[row, prompt_length + int(positions[0]):] = self.eos_id
+            result[result == self.mask_id] = self.eos_id
+            return result
 
     def select_seqs(self, idx):
         arr = copy.copy(self)

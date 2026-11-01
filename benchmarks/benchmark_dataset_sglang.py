@@ -8,6 +8,7 @@ import time
 import tqdm
 import json
 import random
+import socket
 
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.layers.moe import initialize_moe_config
@@ -88,6 +89,7 @@ def load_quant_config(config, path):
 
 @ torch.no_grad()
 def main(world_size, rank, gpu_id, args):
+    random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
     print('started', world_size, rank, gpu_id, args)
     torch.cuda.set_device(gpu_id)
     device = torch.device(gpu_id)
@@ -223,11 +225,20 @@ def main(world_size, rank, gpu_id, args):
             backend='sglang',
             mini_batch_size=args.mini_batch_size,
             prefilling_limit=args.prefilling_limit,
-            use_naive_batching=args.use_naive_batching
+            use_naive_batching=args.use_naive_batching,
+            max_post_edit_steps=args.post_edit_steps
         )
     else:
         dllm = BlockDiffusionLLM(model, decoder, BlockIteratorFactory(start_block_align=True, use_block_diffusion=True), cache_factory=cache_factory, early_stop=True, maximum_unroll=1, expected_tpf=15, backend='sglang', mini_batch_size=args.mini_batch_size, prefilling_limit=args.prefilling_limit, use_naive_batching=args.use_naive_batching)
     
+    # Count actual ModelRunner invocations, including every prefill/refresh.
+    model_calls = [0]
+    original_forward = model.forward
+    def counted_forward(*a, **kw):
+        model_calls[0] += 1
+        return original_forward(*a, **kw)
+    model.forward = counted_forward
+    stream = open(os.path.join(args.output_dir, "records.jsonl"), "x") if rank == 0 and args.record_tokens else None
     # warmup for decoding algorithms
     input_ids = torch.randint(0, 100000, (args.mini_batch_size, 64), dtype=torch.long, device=device)
     dllm.generate(input_ids, gen_length=args.gen_len, block_length=args.block_length)
@@ -240,6 +251,7 @@ def main(world_size, rank, gpu_id, args):
     sorted_input_ids = [all_input_ids[i] for i in sorted_indices]
     sorted_padded_gen_lens = [padded_gen_lens[i] for i in sorted_indices]
 
+    generation_calls_start = model_calls[0]
     for wi in range(1):
         outputs = []
         total_forward = 0
@@ -266,10 +278,15 @@ def main(world_size, rank, gpu_id, args):
             for j in range(len(input_ids)):
                 batch_input_ids[j, :input_ids[j].shape[1]] = input_ids[j].to(device)
             input_ids = batch_input_ids
+            torch.cuda.synchronize()
+            prev_model_calls = model_calls[0]
             inner_start = time.time()
+            before_refresh = [getattr(dllm.block_runner, n, 0) for n in ['window_refresh_count', 'window_refresh_left_forwards', 'window_refresh_right_forwards']]
+            before_prune = dict(getattr(dllm.block_runner, "prune_stats", {}))
             prev_forwards = dllm.num_forwards
             out = dllm.generate(input_ids, gen_length=min_padded_length, block_length=block_length)
             nfe = dllm.num_forwards - prev_forwards
+            torch.cuda.synchronize()
             inner_stop = time.time()
             sample_time = inner_stop - inner_start
             for j in range(input_ids.shape[0]):
@@ -278,7 +295,8 @@ def main(world_size, rank, gpu_id, args):
             total_time += sample_time
             batch_token_number = 0
             for j in range(input_ids.shape[0]):
-                token_number = int(((out[j]!=156892)&(out[j]!=156895)).sum() - sorted_input_ids[i+j].shape[1])
+                generated = out[j, sorted_input_ids[i+j].shape[1]:]
+                token_number = int(((generated != 156892) & (generated != 156895)).sum())
                 batch_token_number += token_number
                 token_numbers.append(token_number)
 
@@ -296,6 +314,26 @@ def main(world_size, rank, gpu_id, args):
                         answer = cut_eos(out[j, sorted_input_ids[i+j].shape[1]:].unsqueeze(0))[0]
                         # print(answer)
                         print(f'generated text {j}, length: {len(answer)}, content: {tokenizer.decode(answer, skip_special_tokens=False)}')
+            if stream is not None:
+                original_idx = sorted_indices[i]
+                trace = dllm.last_generation_trace
+                unfiltered = trace['raw_output_token_ids'][0].tolist()
+                current_refresh = [getattr(dllm.block_runner, n, 0) for n in ['window_refresh_count', 'window_refresh_left_forwards', 'window_refresh_right_forwards']]
+                raw_tokens = out[0].tolist()
+                record = {"id": ids[original_idx], "prompt": prompts[original_idx],
+                    "answer": tokenizer.decode(out[0, sorted_input_ids[i].shape[1]:], skip_special_tokens=True),
+                    "raw_output_token_ids": unfiltered, "decoded_end": trace["decoded_end"],
+                    "stop_reason": trace["stop_reason"],
+                    "window_refresh_counts": [a-b for a,b in zip(current_refresh, before_refresh)],
+                    "output_token_ids": raw_tokens, "prompt_token_ids": sorted_input_ids[i][0].tolist(),
+                    "prompt_length": sorted_input_ids[i].shape[1], "generated_length": token_number,
+                    "padded_generation_limit": min_padded_length, "nfe_original": nfe,
+                    "model_calls": model_calls[0] - prev_model_calls, "seconds": sample_time,
+                    "tpf_original": tpf, "tpf_model_calls": token_number/(model_calls[0]-prev_model_calls),
+                    "tps": tps, "post_edit_steps": args.post_edit_steps, "seed": args.seed,
+                    "prune_stats": {k: v-before_prune.get(k, 0) for k, v in getattr(dllm.block_runner, "prune_stats", {}).items()},
+                    "config": args.config}
+                stream.write(json.dumps(record, ensure_ascii=False) + "\n"); stream.flush(); os.fsync(stream.fileno())
             total_token += batch_token_number
 
         total_token = total_token
@@ -329,6 +367,17 @@ def main(world_size, rank, gpu_id, args):
             answer = (tokenizer.decode(out[0, all_input_ids[i].shape[1]:], skip_special_tokens=True))
             answers.append(answer)
         print(f'Forward: {total_forward}, Time: {stop-start}, FPS: {total_forward/total_time}({np.mean(fpss)}), TPS: {total_token/total_time}({np.mean(tpss)}), TPF: {total_token/total_forward}({np.mean(tpfs)})')
+        actual_calls = model_calls[0] - generation_calls_start
+        metrics = {"generated_tokens": total_token, "model_calls": actual_calls,
+            "nfe_original": total_forward, "generation_seconds": total_time,
+            "TPF_all_model_calls": total_token / actual_calls,
+            "TPF_original": total_token / total_forward, "TPS": total_token / total_time,
+            "post_edit_steps": args.post_edit_steps, "seed": args.seed, "config": args.config}
+        print("Generation metrics:", json.dumps(metrics))
+        with open(os.path.join(args.output_dir, args.exp_name + "_metrics.json"), "w") as metric_file:
+            json.dump(metrics, metric_file, indent=2)
+        if stream is not None:
+            stream.close()
         filename = args.output_dir+'/'+'_'.join([str(item) for item in [args.exp_name, dataset_name, args.config, args.parallel_decoding, args.threshold, args.prefix_look]])+'.jsonl'
         with open (filename, 'w') as f:
             for i in range(len(answers)):
@@ -374,12 +423,23 @@ if __name__ == '__main__':
     parser.add_argument('--mini_batch_size', type=int, default=4)
     parser.add_argument('--use_quant', action='store_true')
     parser.add_argument('--prefilling_limit', type=int, default=128)
+    parser.add_argument('--post_edit_steps', type=int, default=16, help='MBE single-block post-edit limit; 0 disables only these extra steps')
+    parser.add_argument('--record_tokens', action='store_true', help='Write token/EOS/KV-call diagnostics for single-request config47/48 runs')
+    parser.add_argument('--seed', type=int, default=20261101)
     parser.add_argument('--config', type=int, default=0)
     parser.add_argument('--use_naive_batching', action='store_true')
 
 
     args = parser.parse_args()
-    port = random.randint(40000, 60000)
+    if args.post_edit_steps < 0:
+        parser.error('--post_edit_steps must be nonnegative')
+    if args.record_tokens and (args.batch_size != 1 or args.config not in (47, 48)):
+        parser.error('--record_tokens requires batch_size=1 and config47 or48')
+    # A kernel-assigned rendezvous port avoids reusing an occupied random port
+    # across serialized TP jobs. This does not consume the decoding RNG stream.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as rendezvous_socket:
+        rendezvous_socket.bind(('127.0.0.1', 0))
+        port = rendezvous_socket.getsockname()[1]
     args.port = str(port)
     if args.batch_size==1:
         args.use_naive_batching = True
@@ -593,3 +653,7 @@ if __name__ == '__main__':
             p.start()
         for p in procs:
             p.join()
+        with open(os.path.join(args.output_dir, args.exp_name + '_rank_exits.json'), 'w') as f:
+            json.dump([{'rank': i, 'pid': p.pid, 'exit': p.exitcode} for i, p in enumerate(procs)], f, indent=2)
+        if any(p.exitcode != 0 for p in procs):
+            raise SystemExit("Rank failure: " + str([p.exitcode for p in procs]))
