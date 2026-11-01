@@ -984,7 +984,8 @@ class LLaDA2Block(nn.Module):
         if "is_next_layer_sparse" in inspect.signature(LayerScatterModes.init_new).parameters:
             scatter_kwargs["is_next_layer_sparse"] = (
                 self._is_layer_sparse(config, layer_id=layer_id + 1, is_nextn=False)
-                if layer_id + 1 < config.num_hidden_layers else None
+                if layer_id + 1 < config.num_hidden_layers
+                else None
             )
         self.layer_scatter_modes = LayerScatterModes.init_new(
             **scatter_kwargs,
