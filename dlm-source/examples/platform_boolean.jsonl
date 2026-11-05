@@ -1,0 +1,2 @@
+{"id":"boolean-true","prompt":[4],"schema":{"const":true},"expected":true}
+{"id":"boolean-false","prompt":[4],"schema":{"const":false},"expected":false}
