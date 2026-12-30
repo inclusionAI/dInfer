@@ -1086,6 +1086,7 @@ def show_modules(module: nn.Module, prefix: str = ""):
     
 class FusedOlmoeForCausalLM(OlmoePreTrainedModel):
     _tied_weights_keys = ["lm_head.weight"]
+    supports_independent_blocks = True
 
     def __init__(self, config):
         super().__init__(config)

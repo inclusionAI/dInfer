@@ -496,6 +496,56 @@ class DiffusionKVCacheManager:
             replace_position = (int(block_start), int(block_end))
         return self.past_key_values, replace_position
 
+class BlockWorkingKV(KVCache):
+    """Own the K/V for one set of block positions.
+
+    In-place updates return views of the working buffer. A later update can
+    overwrite those views, so callers that retain them must make a copy.
+    """
+
+    def __init__(self, data, positions=None, inplace=True):
+        self._data = data
+        self.positions = positions
+        self.inplace = inplace
+
+    def update(self, key_states, val_states, layer_idx, replace_position=None, backend='vllm'):
+        if backend != 'vllm':
+            raise ValueError('Block working KV requires the vLLM model path')
+        keys = self.get_keys(layer_idx)
+        values = self.get_values(layer_idx)
+        if self.positions is None:
+            start, end = replace_position
+            keys[:, :, start:end].copy_(key_states)
+            values[:, :, start:end].copy_(val_states)
+        else:
+            index = self.positions[:, None, :, None].expand_as(key_states)
+            if not self.inplace:
+                return keys.scatter(2, index, key_states), values.scatter(2, index, val_states)
+            keys.scatter_(2, index, key_states)
+            values.scatter_(2, index, val_states)
+        return keys, values
+
+
+class WorkingDualCacheManager(DiffusionKVCacheManager):
+    """Keep one writable copy of the refresh snapshot until the block changes."""
+
+    def __init__(self):
+        super().__init__(cache_type='dual')
+        self.work = None
+        self.window = None
+
+    def update(self, past_key_values, range_start=None, range_end=None):
+        super().update(past_key_values, range_start, range_end)
+        self.work = None
+
+    def get_key_values(self, block_start, block_end):
+        snapshot, window = super().get_key_values(block_start, block_end)
+        if self.work is None or self.window != window:
+            self.work = BlockWorkingKV(snapshot._data.clone())
+            self.window = window
+        return self.work, window
+
+
 class BlockDiffusionPrefixCacheManager(DiffusionKVCacheManager):
     """
      KVcache manager of block diffusion.
