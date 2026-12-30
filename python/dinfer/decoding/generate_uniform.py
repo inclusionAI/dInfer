@@ -1,3 +1,5 @@
+import copy
+
 import torch
 import numpy as np
 import logging
@@ -6,6 +8,9 @@ from transformers.models.layoutlmv2.modeling_layoutlmv2 import relative_position
 
 from .utils import TokenArray, DistAlignedTokenArray, gather_sequence_block
 from .utils import calculate_op_num, BlockLoc
+from .utils import DiffusionKVCacheManager, WorkingDualCacheManager
+from .parallel_strategy import ThresholdParallelDecoder
+from .scheduler import DualCacheScheduler
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +74,38 @@ class BlockRunner:
         self.early_stop = early_stop
         self.maximum_unroll = maximum_unroll
         self.expected_tpf = expected_tpf
+        self.compact_finished_rows = False
+
+    def _decode_active_rows(self, model, decoder, tokens, cache, location, block_id):
+        start, end = location.start, location.end
+        rows = torch.arange(tokens.batch_size, device=tokens.device)
+        active_tokens = tokens
+        # The next block starts from the full batch, so retain only a local manager.
+        if isinstance(cache, WorkingDualCacheManager):
+            cache = WorkingDualCacheManager()
+        else:
+            cache = DiffusionKVCacheManager(cache_type='dual')
+        while True:
+            keep = (active_tokens[:, start:end] == decoder.mask_id).any(1).nonzero().flatten()
+            if not keep.numel():
+                break
+            if keep.numel() != rows.numel():
+                rows = rows.index_select(0, keep)
+                active_tokens = active_tokens.select_seqs(keep)
+                snapshot = cache.past_key_values
+                if snapshot is not None:
+                    snapshot = copy.copy(snapshot)
+                    snapshot._data = snapshot._data.index_select(2, keep)
+                    cache.update(snapshot)
+            self.diff_iteration.forward(
+                model, decoder, active_tokens, cache, active_tokens[:, start:end], location, block_id
+            )
+            if active_tokens is not tokens:
+                tokens.data[rows, start:end] = active_tokens[:, start:end]
+        eos = (tokens[:, start:end] == decoder.eos_id).any(1)
+        if self.early_stop:
+            tokens[eos, end:] = decoder.eos_id
+        return eos
 
     def decode(self, model, decoder, x, kv_cache, block, block_loc, block_id):
         """ Decode all tokens in a block.
@@ -94,6 +131,8 @@ class BlockRunner:
         -------
         torch.Tensor : a bool tensor that indicates whether the sequences have finished decoding.
         """
+        if self.compact_finished_rows:
+            return self._decode_active_rows(model, decoder, x, kv_cache, block_loc, block_id)
         orig_x = x
         seq_idx = torch.arange(x.batch_size, device=block.device)
         seq_idx, x = select_undecoded(seq_idx, orig_x, x, block, block_loc, decoder.mask_id, writeback=False)
@@ -516,7 +555,10 @@ class BlockWiseDiffusionLLM(DiffusionLLM):
     cache_factory : KVCacheFactory (optional)
         The KV-cache factory that generates a kv-cache for LLM.
     """
-    def __init__(self, model, decoder, iterator_factory, early_stop=True, cache_factory=None, maximum_unroll=4, expected_tpf=8, use_shift=False):
+    def __init__(self, model, decoder, iterator_factory, early_stop=True, cache_factory=None,
+                 maximum_unroll=4, expected_tpf=8, use_shift=False, *,
+                 compact_finished_rows=False, reuse_working_kv=False,
+                 independent_blocks=False):
         self.model = model
         self.cache_factory = cache_factory
         self.decoder = decoder
@@ -526,7 +568,32 @@ class BlockWiseDiffusionLLM(DiffusionLLM):
         else:
             self.diff_iteration = BaseDiffusionIteration()
         self.block_decoder = BlockRunner(self.diff_iteration, early_stop, maximum_unroll, expected_tpf)
-        
+        self.block_decoder.compact_finished_rows = compact_finished_rows
+        self.reuse_working_kv = reuse_working_kv
+        self.independent_blocks = independent_blocks
+        if compact_finished_rows or reuse_working_kv or independent_blocks:
+            self._check_dual_cache_options()
+        if independent_blocks:
+            DualCacheScheduler.check_model(model)
+
+    def _check_dual_cache_options(self):
+        factory = self.cache_factory
+        if (
+            type(self.diff_iteration) is not BaseDiffusionIteration
+            or type(self.decoder) is not ThresholdParallelDecoder
+            or self.decoder.temperature != 0
+            or factory is None or factory.cache_type != 'dual'
+            or factory.backend != 'vllm' or factory.is_bd_model
+            or factory.cache_update_freq is not None
+            or self.iterator_factory._start_block_align or self.iterator_factory._use_bd
+            or (torch.distributed.is_initialized() and torch.distributed.get_world_size() != 1)
+        ):
+            raise ValueError('Requires single-device deterministic decoding with plain dual cache')
+
+    def create_scheduler(self, max_running=4):
+        """Create an independent-block scheduler with iteration-level admission."""
+        self._check_dual_cache_options()
+        return DualCacheScheduler(self, max_running)
 
     @property
     def num_forwards(self):
@@ -540,12 +607,26 @@ class BlockWiseDiffusionLLM(DiffusionLLM):
     def generate(self, prompt, gen_length=128, block_length=128):
         ''' Generate tokens with diffusion iterations block by block.
         '''
+        self.diff_iteration.iter_no = 0
+        if self.independent_blocks:
+            if prompt.ndim != 2 or prompt.shape[0] == 0:
+                raise ValueError('Expected nonempty [batch, prompt_length] input')
+            scheduler = self.create_scheduler(prompt.shape[0])
+            for row, tokens in enumerate(prompt.split(1)):
+                scheduler.submit(str(row), tokens, gen_length, block_length)
+            while scheduler.step():
+                pass
+            rows = torch.cat([scheduler.results[str(row)] for row in range(prompt.shape[0])])
+            if rows.shape[0] == 1:
+                return rows[rows != self.decoder.eos_id].unsqueeze(0)
+            return rows
         x = TokenArray(prompt, gen_length, self.decoder.mask_id, self.decoder.eos_id, self.model.device)
         it = self.iterator_factory.create(x, block_length)
 
-        # We need to reset iter_no at the beginning of generating a sequence.
-        self.diff_iteration.iter_no = 0
-        kv_cache = self.cache_factory.create() if self.cache_factory is not None else None
+        if self.reuse_working_kv:
+            kv_cache = WorkingDualCacheManager()
+        else:
+            kv_cache = self.cache_factory.create() if self.cache_factory is not None else None
         for block_id, (block_loc, block) in enumerate(it):
             self.decoder.block_init(block, block_id)
             decode_compl = self.block_decoder.decode(self.model, self.decoder, x, kv_cache, block, block_loc, block_id)
